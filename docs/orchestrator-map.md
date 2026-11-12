@@ -83,7 +83,8 @@ sequenceDiagram
 | **Orchestrator** | `claude-sonnet-5.5` | Runs the loop: plan approval, batching, every delegation, focused-test check, staging, commits, the gate, push, PR, merge (if the policy allows), closure, handoff. | Pushes to the default branch, enables auto-merge, treats an automated "Continue." as plan approval. |
 | **Architect** | `claude-sonnet-5.5` | `intake` (plan), `file-issues` (after approval), `build-prompt` (verify-first), `triage` (failures). | Edits code or tests, closes issues, pushes, merges. |
 | **Builder** | `claude-sonnet-5.5` | Implements one issue with focused tests; repairs exactly the findings it is given. | Makes design decisions, adds dependencies, stages, commits, weakens a test. Stops and reports instead of guessing. |
-| **Diff Reviewer** | `gpt-6.1-sol` (fallback `gpt-6-luna`) | Asks "does the next consumer accept this change?": renders what crosses the boundary, probes untested paths, checks that each test would fail without the fix. | Edits, stages or commits; approves because tests pass. |
+| **Diff Reviewer** | `gpt-6.1-sol` (fallback `gpt-6-luna`), effort high | Asks "does the next consumer accept this change?": renders what crosses the boundary, probes untested paths, checks that each test would fail without the fix. Sorts each finding as a blocker or a follow-up. Reviews round 1 of an ordinary change and every delta round, which covers only the repair diff. | Edits, stages or commits; approves because tests pass; promotes a follow-up to a blocker. |
+| **Deep Reviewer** | the reviewer's model, effort max | The same reviewer, for round 1 of a risky change: security or privacy, untrusted input, stored data, a shared contract, CI and deploy. | The same. |
 
 The reviewer must be a different model family from the Builder; bootstrap refuses a same-family config. Models are passed explicitly on every delegation.
 
@@ -97,9 +98,11 @@ The reviewer must be a different model family from the Builder; bootstrap refuse
 | Picking a batch | Takes the first issue whose dependencies are closed, plus up to `maxBatchSize - 1` issues tightly coupled to it (a dependency, or the same files or interface). Never unrelated issues. |
 | An issue is unclear | Asks the Architect for a verify-first build prompt instead of sending the issue straight to the Builder. |
 | The Builder hits a hard stop | Sends it to the Architect for triage; a decision reserved for the human goes to the human. |
-| Review finds a blocker or a repair regression | Fresh Builder delegation with the exact findings, then a delta review (a full review if a shared interface changed). |
-| Review finds code the issue does not need (size) | Deletes it with the round's other repairs; from round 2 on, only leftovers the change itself made unused are deleted and other size findings go to the follow-up issue. A size-only repair that just removes code the change added runs the focused tests with no further review round. |
-| Review round `maxReviewRounds` ends not ready | Parks the issue (`needs-human` label, comment with open findings and a recommendation) and continues with independent work. |
+| Round 1 of a change | Sends it to the Deep Reviewer when it touches security or privacy, untrusted input, stored data, a shared contract or CI and deploy; otherwise to the Diff Reviewer. |
+| Review finds a blocker or a repair regression | Fresh Builder delegation with the exact blockers, then a delta review of only the repair diff (`git diff <previous tree> <new tree>`) by the Diff Reviewer (a full review if a shared interface changed). |
+| Review finds a follow-up | Adds it to the batch's follow-up issue. It never starts a repair round. |
+| Review finds code the issue does not need (size) | A follow-up, unless the extra code breaks something. Leftovers the change itself made unused are deleted with a blocker repair, or alone with only the focused tests and no further review round. |
+| Review round `maxReviewRounds` ends with blockers open | Parks the issue (`needs-human` label, comment with open blockers and a recommendation) and continues with independent work. |
 | The gate is red | Finds the issue that caused it, repairs, re-reviews, commits, gates again. |
 | Merge policy `human` | Starts the next batch only if it doesn't depend on the unmerged PR; otherwise writes the handoff and waits with a watchdog. |
 | Merge policy `agent-after-green` | Merges only after green CI checks and a receipt that matches the PR head. A repository with no CI is treated as `human`. |

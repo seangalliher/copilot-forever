@@ -10,7 +10,8 @@
     "orchestrator": "high",
     "architect": "max",
     "builder": "high",
-    "reviewer": "max"
+    "reviewer": "high",
+    "deepReviewer": "max"
   },
   "gate": {
     "command": "npm test",
@@ -18,6 +19,13 @@
   },
   "tests": {
     "focused": "npx vitest run <test file>"
+  },
+  "review": {
+    "firstRoundMinutes": 15,
+    "deltaRoundMinutes": 8
+  },
+  "commands": {
+    "timeoutMinutes": 10
   },
   "caps": {
     "maxIssuesPerPlan": 10,

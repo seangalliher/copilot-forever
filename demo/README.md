@@ -2,7 +2,7 @@
 
 This demo builds **LoopBoard** ([GOAL.md](GOAL.md)), a local-first kanban board that runs in the browser, from an empty GitHub repository (`seangalliher/loopboard`). Everything runs in GitHub Copilot. Expected loop time: a few hours for about 10 to 12 issues. [VIDEO-SCRIPT.md](VIDEO-SCRIPT.md) is the video built around this run.
 
-Models ([goal-loop.config.json](goal-loop.config.json)): `claude-sonnet-5.5` for the Orchestrator, Architect and Builder; `gpt-6.1-sol` for the Diff Reviewer (fallback `gpt-6-luna`, also not the builder's family).
+Models ([goal-loop.config.json](goal-loop.config.json)): `claude-sonnet-5.5` for the Orchestrator, Architect and Builder; `gpt-6.1-sol` for the Diff Reviewer and Deep Reviewer (fallback `gpt-6-luna`, also not the builder's family). The Diff Reviewer runs at high effort; the Deep Reviewer, at max, takes round 1 of risky changes.
 
 The same goal runs in either mode. Steps 1 to 7 are shared; then follow **A** (persistent session, the one in the video) or **B** (Ralph loop). To show both, use two repositories, for example `loopboard` and `loopboard-ralph`.
 
@@ -49,7 +49,7 @@ curl --create-dirs -o .goal-loop/config.json https://raw.githubusercontent.com/s
 curl -o .goal-loop/GOAL.md https://raw.githubusercontent.com/seangalliher/copilot-forever/main/demo/GOAL.md
 ```
 
-**4. Set it up.** Setup checks the tools, and says how to fix any that are missing. It then writes the four agents, the standing orders, the gate script and the handoff template into the repository. For mode A, add `--start`: it also schedules the watcher every 10 minutes and starts the standalone agent host. Leave it out for mode B.
+**4. Set it up.** Setup checks the tools, and says how to fix any that are missing. It then writes the agents, the standing orders, the gate script and the handoff template into the repository. For mode A, add `--start`: it also schedules the watcher every 10 minutes and starts the standalone agent host. Leave it out for mode B.
 
 ```bash
 copilot-forever setup --start
@@ -100,7 +100,7 @@ The issues appear with the `goal-loop` label and the loop begins. You can quit V
 **What you will see**
 
 - One PR per batch (one to three coupled issues), each with the review rounds, the gate receipt summary and `Closes #…` lines, merged after CI is green.
-- Diff Reviewer findings fixed before each commit. An issue not converged after review round 3 is parked with `goal-loop:needs-human` and a comment; the loop continues with other work.
+- Review blockers fixed before each commit; follow-ups collected in one follow-up issue per batch. An issue with blockers still open after review round 3 is parked with `goal-loop:needs-human` and a comment; the loop continues with other work.
 - A log trim once the session log passes 25 MiB **and** a compaction has completed: the Orchestrator writes a handoff addendum and stops at a safe point; within about 10 minutes the watcher stops the host, trims, restarts it and sends "Continue."; a notification says *Agent log trimmed and resumed (X -> Y MiB)*. The watcher's log is `~/.copilot-forever/logs/copilot-forever.log`. If no compaction has happened yet, the trim is refused, the agent is told to continue, and it asks again later.
 - At the end, a final addendum in `.goal-loop/handoff.md` with what was built, the PRs, receipts and time taken.
 

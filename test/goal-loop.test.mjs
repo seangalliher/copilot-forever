@@ -27,10 +27,10 @@ function gitRepo() {
 }
 
 /** A repo with .goal-loop/config.json whose gate command is `node t.js`, and t.js exiting `code`. */
-function gateRepo(script = "console.log('3 tests passed'); process.exit(0)") {
+function gateRepo(script = "console.log('3 tests passed'); process.exit(0)", timeoutMinutes = 1) {
   const r = gitRepo();
   fs.mkdirSync(path.join(r.d, '.goal-loop'), { recursive: true });
-  fs.writeFileSync(path.join(r.d, '.goal-loop', 'config.json'), JSON.stringify({ gate: { command: 'node t.js', timeoutMinutes: 1 } }));
+  fs.writeFileSync(path.join(r.d, '.goal-loop', 'config.json'), JSON.stringify({ gate: { command: 'node t.js', timeoutMinutes } }));
   fs.writeFileSync(path.join(r.d, '.goal-loop', '.gitignore'), 'receipts/\n');
   fs.writeFileSync(path.join(r.d, 't.js'), script);
   r.g('add', '.goal-loop/config.json', '.goal-loop/.gitignore', 't.js');
@@ -87,6 +87,30 @@ test('gate: a failing test command fails the gate and the receipt says so', () =
     assert.equal(rc.exitCode, 7);
     assert.match(rc.tail, /1 failed/);
     assert.equal(gate(d, '--verify', 'red').status, 4);
+  } finally { rm(d); }
+});
+
+test('gate: a hung test command is stopped at the timeout, with everything it started', () => {
+  // The command starts a child that keeps the output open and never exits, then hangs itself.
+  const { d } = gateRepo(`const { spawn } = require('child_process');
+const c = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'inherit' });
+require('fs').writeFileSync('.goal-loop/receipts/child.pid', String(c.pid));
+console.log('started');
+setInterval(() => {}, 1000);`, 0.05);
+  try {
+    const t0 = Date.now();
+    const r = gate(d, '--label', 'hung');
+    assert.equal(r.status, 1, r.stdout + r.stderr);
+    assert.ok(Date.now() - t0 < 30000, 'the gate finished soon after its 3 s timeout');
+    const rc = receipt(d, 'hung');
+    assert.equal(rc.result, 'fail');
+    assert.match(rc.notes.join(';'), /timed out after 0\.05 min/);
+    const pid = Number(fs.readFileSync(path.join(d, '.goal-loop', 'receipts', 'child.pid'), 'utf8'));
+    let alive = true;
+    for (let i = 0; i < 20 && alive; i++) {
+      try { process.kill(pid, 0); spawnSync(process.execPath, ['-e', 'setTimeout(() => {}, 250)']); } catch { alive = false; }
+    }
+    assert.equal(alive, false, 'the child the command started was stopped too');
   } finally { rm(d); }
 });
 
@@ -170,6 +194,14 @@ test('templates: every placeholder renders and frontmatter carries the configure
   assert.match(byName['.github/agents/orchestrator.agent.md'], /Builder is `Goal Builder`/, 'the Orchestrator delegates by the prefixed names');
   assert.match(byName['.github/agents/builder.agent.md'], /model: "builder-model-x"/);
   assert.match(byName['.github/agents/diff-reviewer.agent.md'], /model: "gpt-review"/);
+  const deep = byName['.github/agents/deep-reviewer.agent.md'];
+  assert.match(deep, /^---\nname: "Goal Deep Reviewer"\n[\s\S]*model: "gpt-review"/, 'the deep reviewer is the same model under its own name');
+  assert.match(deep, /deep reviewer, run at a higher reasoning effort for round 1 of a risky change/);
+  assert.match(byName['.github/agents/diff-reviewer.agent.md'], /everyday reviewer: round 1 of an ordinary change, and every delta round/);
+  for (const r of [deep, byName['.github/agents/diff-reviewer.agent.md']]) {
+    assert.match(r, /about 15 minutes[\s\S]*only the repair diff[\s\S]*about 8 minutes/, 'round budgets rendered');
+    assert.match(r, /\*\*Blocker\*\*[\s\S]*\*\*Follow-up\*\*/, 'findings are sorted');
+  }
   assert.match(byName['.github/agents/architect.agent.md'], /model: "arch-z"/);
   const orch = byName['.github/agents/orchestrator.agent.md'];
   assert.match(orch, /APPROVE PLAN/);
@@ -177,14 +209,22 @@ test('templates: every placeholder renders and frontmatter carries the configure
   assert.match(orch, /Never enable auto-merge/);
   assert.match(orch, /Long-running session: log trims at safe points/, 'safe-point rule embedded');
   assert.match(orch, /\.goal-loop\/trim-request\.json/);
-  assert.match(orch, /never blocks after round 1/, 'wording-only findings do not use up review rounds');
+  assert.match(orch, /Only blockers start a repair round/, 'follow-ups do not use up review rounds');
+  assert.match(orch, /Deep Reviewer is `Goal Deep Reviewer`/);
+  assert.match(orch, /git diff <previous tree> <new tree>/, 'delta rounds get only the repair diff');
+  assert.match(orch, /no single command longer than 10 minutes/);
+  assert.match(byName['.github/copilot-instructions.md'], /## Commands: every one has a time limit/);
   assert.match(byName['.github/agents/builder.agent.md'], /make the claim smaller or delete it/, 'repairs shrink claims');
   assert.ok(!/tools:/.test(orch.split('---')[1]), 'orchestrator keeps all tools (it delegates)');
   assert.ok(!/\bedit\b/.test(byName['.github/agents/diff-reviewer.agent.md'].split('---')[1]), 'reviewer cannot edit');
 });
 
 test('agents: the name prefix and effort levels are validated; an empty prefix gives plain names', () => {
-  assert.deepEqual(agentNames(resolveGoalLoopConfig({})), { orchestrator: 'Goal Orchestrator', architect: 'Goal Architect', builder: 'Goal Builder', reviewer: 'Goal Diff Reviewer' });
+  assert.deepEqual(agentNames(resolveGoalLoopConfig({})), { orchestrator: 'Goal Orchestrator', architect: 'Goal Architect', builder: 'Goal Builder', reviewer: 'Goal Diff Reviewer', deepReviewer: 'Goal Deep Reviewer' });
+  assert.throws(() => resolveGoalLoopConfig({ review: { deltaRoundMinutes: 0 } }), /review\.deltaRoundMinutes/);
+  assert.throws(() => resolveGoalLoopConfig({ commands: { timeoutMinutes: 'soon' } }), /commands\.timeoutMinutes/);
+  const d = resolveGoalLoopConfig({});
+  assert.deepEqual([d.effort.reviewer, d.effort.deepReviewer], ['high', 'max'], 'everyday review at high, risky changes at max');
   assert.equal(agentNames(resolveGoalLoopConfig({ agents: { namePrefix: '' } })).builder, 'Builder');
   assert.throws(() => resolveGoalLoopConfig({ effort: { builder: 'extreme' } }), /effort\.builder must be one of/);
   assert.throws(() => resolveGoalLoopConfig({ agents: { namePrefix: 'a"b' } }), /agents\.namePrefix/);
@@ -203,7 +243,8 @@ test('effort: written to Copilot settings for the subagents only, keeping other 
     assert.equal(s.subagents.agents.Builder.effortLevel, 'max', 'an agent the kit does not own is untouched');
     assert.equal(s.subagents.agents['Goal Builder'].effortLevel, 'medium');
     assert.equal(s.subagents.agents['Goal Architect'].effortLevel, 'max');
-    assert.equal(s.subagents.agents['Goal Diff Reviewer'].effortLevel, 'max');
+    assert.equal(s.subagents.agents['Goal Diff Reviewer'].effortLevel, 'high');
+    assert.equal(s.subagents.agents['Goal Deep Reviewer'].effortLevel, 'max');
     assert.ok(!('Goal Orchestrator' in s.subagents.agents), 'the main session is set in the picker, not here');
     assert.match(fs.readFileSync(`${file}.bak-copilot-forever`, 'utf8'), /comment line/, 'previous file kept');
     assert.equal(applyEffortSettings(cfg, logger(), { file }).changed, false, 'a rerun changes nothing');

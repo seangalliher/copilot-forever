@@ -4,6 +4,21 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Changed
+
+- **Faster review in the goal loop.** In the first public LoopBoard run, the Diff Reviewer took about 60% of agent time (24 runs at max effort, 4 h 46 m), and two polish-heavy issues used six review rounds each. The changes:
+  - **Review sized to the risk:** a new **Deep Reviewer** agent (`deep-reviewer.agent.md`) is the same reviewer and model under its own name, so it can have its own effort (`effort.deepReviewer`, default `max`). The Orchestrator sends round 1 of a risky change to it: security or privacy, untrusted input, stored data, a shared contract, CI and deploy. Everything else goes to the Diff Reviewer, now at `high` by default.
+  - **Delta rounds review only the delta:** the Orchestrator snapshots each candidate with `git write-tree`. A delta round gets only `git diff <previous tree> <new tree>` and the findings it answers.
+  - **Time budgets:** `review.firstRoundMinutes` (15) and `review.deltaRoundMinutes` (8) are given to the reviewer, which reports what it did not check when time runs out.
+  - **Blockers and follow-ups:** the reviewer sorts every finding as a blocker or a follow-up. A blocker is wrong behaviour in ordinary use, an unmet acceptance criterion, a failing build or test, data loss, a security defect, or a broken contract. Only blockers start a repair round; follow-ups go to the batch's one follow-up issue. Parking now means blockers are still open after the last round.
+  - **Command timeouts:** a new standing order gives every command a time limit (`commands.timeoutMinutes`, default 10). It covers `CI=true` for test runners, no foreground dev servers or watchers, and self-bounding check scripts. A hung command is stopped and reported, not waited on. In the LoopBoard run, a throwaway browser check hung a Builder run for 30 minutes.
+  - Safety is unchanged: a reviewer from a different model family, the gate receipt, PRs only, the STOP file and the caps.
+  - **To upgrade a repository:** run `setup --force` to re-render the agents and add the Deep Reviewer. An existing `.goal-loop/config.json` keeps its `effort.reviewer` until you change it.
+
+### Fixed
+
+- **The gate stops a hung test command and everything it started.** Before, a timeout killed only the shell. On Windows a test runner it started kept the output open, so the gate never finished. The gate now kills the process tree (`taskkill /T` on Windows, the process group elsewhere), and finishes 10 s after the timeout even if something still holds the output.
+
 ### Fixed
 
 - **A continue that fails after a trim is retried.** Before, when the trim worked but the continue did not go through (every try failed, or the host did not come back), the watcher showed one "resume needed" notification and never tried again: later runs found no session, because a restarted host holds no lock on it until a message loads it, and network and stall resume treat a trim stop as deliberate. The same design left an agent idle for 22 hours on a real machine. The trim run now records the owed continue in `<stateDir>/pending-continue-<instanceName>.json`, and every later run retries it once before looking for the session, with a message that says when the trim happened and asks the agent to check git state and running work first. It is cleared when it goes through or when the log shows the session was resumed by hand; after `watch.pendingContinueMaxTries` (default 6) runs it notifies once. `--dry-run` reports what it would do. The scheduled watcher's time limit now allows for two rounds of continue tries; run `install` again to update an existing schedule.

@@ -99,18 +99,46 @@ out(`running \`${command}\` on ${h.commit.slice(0, 12)} (${h.branch}); output: $
 
 const hash = createHash('sha256');
 let tail = '';
-const child = spawn(command, { cwd: root, shell: true, stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, CI: process.env.CI ?? 'true' } });
+// On POSIX the command gets its own process group, so a timeout can stop everything it started.
+const child = spawn(command, { cwd: root, shell: true, detached: process.platform !== 'win32', stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, CI: process.env.CI ?? 'true' } });
 const onData = (d) => {
+  if (done) return;
   fs.writeSync(log, d);
   hash.update(d);
   tail = (tail + d.toString('utf8')).slice(-4000);
 };
 child.stdout.on('data', onData);
 child.stderr.on('data', onData);
-let timedOut = false;
-const timer = setTimeout(() => { timedOut = true; child.kill('SIGKILL'); }, timeoutMin * 60000);
 
-child.on('close', (code, signal) => {
+/** Stop the command and everything it started: killing only the shell can leave a test runner holding the output open. */
+function killTree() {
+  try {
+    if (process.platform === 'win32') {
+      spawnSync(path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'taskkill.exe'), ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore' });
+    } else {
+      process.kill(-child.pid, 'SIGKILL');
+    }
+  } catch { /* already gone */ }
+  try { child.kill('SIGKILL'); } catch { /* already gone */ }
+}
+
+let timedOut = false;
+let done = false;
+let exitCode = null;
+let exitSignal = null;
+child.on('exit', (code, signal) => { exitCode = code; exitSignal = signal; });
+const timer = setTimeout(() => {
+  timedOut = true;
+  killTree();
+  // If something still holds the output open, finish anyway rather than wait on it.
+  setTimeout(() => finish(exitCode, exitSignal ?? 'SIGKILL'), 10000).unref();
+}, timeoutMin * 60000);
+
+child.on('close', (code, signal) => finish(code, signal));
+
+function finish(code, signal) {
+  if (done) return;
+  done = true;
   clearTimeout(timer);
   fs.closeSync(log);
   const finished = new Date();
@@ -144,4 +172,4 @@ child.on('close', (code, signal) => {
   out(`${result.toUpperCase()}: exit ${code}${notes.length ? ` (${notes.join('; ')})` : ''}, ${receipt.durationSeconds} s${tests ? `, ${tests}` : ''}`);
   out(`receipt: ${path.relative(root, receiptFile)}`);
   process.exit(result === 'pass' ? 0 : 1);
-});
+}

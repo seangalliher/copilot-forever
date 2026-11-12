@@ -1,6 +1,6 @@
 # Standing orders
 
-These rules apply to every agent in this repository: Orchestrator, Architect, Builder and Diff Reviewer. Role procedures are in `.github/agents/*.agent.md`; the loop's settings (models, test command, caps) are in `.goal-loop/config.json`.
+These rules apply to every agent in this repository: Orchestrator, Architect, Builder, Diff Reviewer and Deep Reviewer. Role procedures are in `.github/agents/*.agent.md`; the loop's settings (models, test command, caps) are in `.goal-loop/config.json`.
 
 Working the issue queue? Then you must be the Orchestrator agent. If you are not, read `.github/agents/orchestrator.agent.md` before doing anything else. After a context compaction, read your own agent file again before your next step.
 
@@ -18,11 +18,19 @@ Working the issue queue? Then you must be the Orchestrator agent. If you are not
 - **The gate** is the repository's full test command (`gate.command` in `.goal-loop/config.json`), run once per batch through `node .goal-loop/gate.mjs`. It runs only on a committed, clean tree and writes a receipt. Only a passing receipt for the exact commit lets a batch be pushed. Any change after the gate invalidates it.
 - Never call a change done because tests pass. Tests are the author's evidence. Review asks what they do not cover.
 
+## Commands: every one has a time limit
+
+A command that hangs costs the whole loop its time. The limit is `commands.timeoutMinutes` in `.goal-loop/config.json`, unless the command has its own (the gate does).
+
+- **Never wait on a command past its limit.** When it is reached, stop the command, and report it as failed with its last output. Do not wait for it again, and do not run it again unchanged.
+- **Run tools so they exit.** Set `CI=true` for test runners, so they run once instead of watching for changes and never open a report server. Run test files directly (`vitest run`, not `vitest`). Never start a dev server, watcher or interactive prompt in the foreground. When a check needs one, start it in the background and stop it when the check is done.
+- **Scripts you write for a check bound themselves**: a timeout on every browser launch, navigation and wait, and an overall timer that exits the process (for example `setTimeout(() => process.exit(2), 120000).unref()`). Close the browser in a `finally`.
+
 ## Committing
 
 - **Never `git add -A`, `git add .` or `git commit -a`.** Stage files by name, after reading `git status`.
 - **Deletion check before every commit.** Run `git diff --cached --stat` and `git diff --cached --diff-filter=D --name-only`. Every deleted file and every large removal must be intended by the issue. If not, unstage it and find out why.
-- **Review before every commit that changes code.** The Diff Reviewer reviews the staged diff on a different model family from the one that wrote it. Act on its findings before committing; do not commit and "fix it later".
+- **Review before every commit that changes code.** The Diff Reviewer (or, for a risky change, the Deep Reviewer) reviews the staged diff on a different model family from the one that wrote it. Repair its blockers before committing; do not commit a blocker and "fix it later". Its follow-ups go to the batch's follow-up issue.
 - Commit on a feature branch. Never push to the default branch, never force-push a shared branch, and never enable auto-merge.
 
 ## Report outcomes faithfully

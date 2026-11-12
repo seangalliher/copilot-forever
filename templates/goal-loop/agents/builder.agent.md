@@ -17,12 +17,12 @@ You implement one issue. The standing orders in `.github/copilot-instructions.md
 2. Search first, then read the ranges you need. Do not page through large files or re-read a file you already hold unchanged.
 3. Follow the patterns already in the repository: its structure, naming, style, libraries and test layout. Write the least code that meets the acceptance criteria, and remove what your change made unused (standing orders, Scope).
 4. Write the tests with the code. Each new test must fail without your change; check that at least once by reverting the change locally and running the test.
-5. Run the **focused** tests: the tests for what you changed and its immediate callers, with the command you were given. Do not run the full suite; the Orchestrator gates the batch.
+5. Run the **focused** tests: the tests for what you changed and its immediate callers, with the command you were given. Do not run the full suite; the Orchestrator gates the batch. Every command has a time limit (standing orders, Commands): when one hangs, stop it and report it instead of waiting.
 6. Stop with your changes in the working tree, unstaged and uncommitted. The Orchestrator stages, reviews and commits.
 
 ## Repair rounds
 
-When you are given review findings, fix exactly those findings, add or adjust a test for each where it applies, and run the focused tests again. Do not rework code the findings do not name. When a finding says a comment, docstring or README sentence claims too much, make the claim smaller or delete it. Never replace it with a longer, more specific claim: the next review has to verify every new claim, and that is how review rounds run out on wording.
+When you are given review findings (blockers), fix exactly those findings, add or adjust a test for each where it applies, and run the focused tests again. Do not rework code the findings do not name. When a finding says a comment, docstring or README sentence claims too much, make the claim smaller or delete it. Never replace it with a longer, more specific claim: the next review has to verify every new claim, and that is how review rounds run out on wording.
 
 ## Report
 

@@ -6,12 +6,12 @@ By **Sean Galliher**. MIT licensed.
 
 > **Headline demo: [LoopBoard](https://github.com/seangalliher/copilot-forever/blob/main/demo/README.md).** A local-first kanban board built from an empty repository (`seangalliher/loopboard`) in a few hours of loop time. The only human input is the goal and one plan approval. The [video script](https://github.com/seangalliher/copilot-forever/blob/main/demo/VIDEO-SCRIPT.md) walks through the whole solution.
 
-The core is the **agent team**: an Architect that plans and files issues, a Builder, a Diff Reviewer on a different model family, and an Orchestrator with review rounds and one receipted test gate per batch. It runs in either of two modes (see [Persistent session or Ralph loop?](#persistent-session-or-ralph-loop)). The repository has two layers; use the first on its own, or both together:
+The core is the **agent team**: an Architect that plans and files issues, a Builder, a Diff Reviewer on a different model family (with a deeper pass for risky changes), and an Orchestrator with review rounds and one receipted test gate per batch. It runs in either of two modes (see [Persistent session or Ralph loop?](#persistent-session-or-ralph-loop)). The repository has two layers; use the first on its own, or both together:
 
 | Layer | What it does | Where |
 |---|---|---|
 | **Keep-alive kit** | Keeps **one** long-lived Copilot agent session running for days: a standalone VS Code agent host that survives editor restarts, automatic `events.jsonl` trims at safe points the agent chooses, followed by an automatic continue, and an automatic continue after a network drop. | this README, `bin/`, `src/` |
-| **Goal loop** | Four Copilot custom agents (Orchestrator, Architect, Builder, Diff Reviewer), shared standing orders, a receipted test gate and a handoff file, with safe defaults: plan approval, caps, a STOP file, PRs only. Runs as a persistent session (on the keep-alive kit) or as a Ralph loop (`copilot-forever loop --mode ralph`, no kit needed). | [templates/goal-loop](templates/goal-loop/README.md), [Orchestrator map](https://github.com/seangalliher/copilot-forever/blob/main/docs/orchestrator-map.md) |
+| **Goal loop** | Copilot custom agents (Orchestrator, Architect, Builder, and a Diff Reviewer with a Deep Reviewer variant for risky changes), shared standing orders, a receipted test gate and a handoff file, with safe defaults: plan approval, caps, a STOP file, PRs only. Runs as a persistent session (on the keep-alive kit) or as a Ralph loop (`copilot-forever loop --mode ralph`, no kit needed). | [templates/goal-loop](templates/goal-loop/README.md), [Orchestrator map](https://github.com/seangalliher/copilot-forever/blob/main/docs/orchestrator-map.md) |
 
 To set it up, install it from npm and run `setup` in your repository's folder:
 

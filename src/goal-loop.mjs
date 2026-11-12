@@ -14,8 +14,8 @@ const EXAMPLE = path.join(TEMPLATES, 'goal-loop.config.example.json');
 export const MERGE_POLICIES = ['human', 'agent-after-green'];
 /** Reasoning effort levels Copilot accepts, plus 'inherit' (use the parent session's). */
 export const EFFORT_LEVELS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'inherit'];
-export const ROLES = ['orchestrator', 'architect', 'builder', 'reviewer'];
-const ROLE_TITLES = { orchestrator: 'Orchestrator', architect: 'Architect', builder: 'Builder', reviewer: 'Diff Reviewer' };
+export const ROLES = ['orchestrator', 'architect', 'builder', 'reviewer', 'deepReviewer'];
+const ROLE_TITLES = { orchestrator: 'Orchestrator', architect: 'Architect', builder: 'Builder', reviewer: 'Diff Reviewer', deepReviewer: 'Deep Reviewer' };
 
 /** The agents' display names: the prefix plus the role, e.g. "Goal Builder". */
 export function agentNames(cfg) {
@@ -64,6 +64,8 @@ export function resolveGoalLoopConfig(raw = {}, { allowSameFamily = false } = {}
   const prefix = cfg.agents?.namePrefix;
   if (typeof prefix !== 'string' || !/^[A-Za-z0-9 ._-]{0,30}$/.test(prefix)) p.push('agents.namePrefix must be up to 30 letters, digits, spaces, dots, dashes or underscores (it can be empty)');
   if (typeof cfg.gate.command !== 'string' || !cfg.gate.command.trim()) p.push('gate.command must be the repository\'s full test command');
+  for (const k of ['firstRoundMinutes', 'deltaRoundMinutes']) if (!Number.isInteger(cfg.review?.[k]) || cfg.review[k] < 1) p.push(`review.${k} must be a positive integer`);
+  if (!Number.isInteger(cfg.commands?.timeoutMinutes) || cfg.commands.timeoutMinutes < 1) p.push('commands.timeoutMinutes must be a positive integer');
   for (const [k, v] of Object.entries(cfg.caps)) if (!Number.isInteger(v) || v < 1) p.push(`caps.${k} must be a positive integer`);
   if (cfg.caps.maxBatchSize > 3) p.push('caps.maxBatchSize must be 3 or less');
   if (cfg.caps.maxReviewRounds > 5) p.push('caps.maxReviewRounds must be 5 or less');
@@ -126,6 +128,12 @@ export function safePointSnippet() {
     .trim();
 }
 
+/** What each reviewer agent is for. The Orchestrator picks one for round 1 by the change's risk. */
+const REVIEWER_SCOPE = {
+  reviewer: 'You are the everyday reviewer: round 1 of an ordinary change, and every delta round.',
+  deepReviewer: 'You are the deep reviewer, run at a higher reasoning effort for round 1 of a risky change: security or privacy, untrusted input, stored data (formats, migrations, deletion), an interface or contract other code or issues depend on, or CI and deploy configuration. Spend the extra effort on that risk.',
+};
+
 export const GITIGNORE = `# goal-loop: machine-local loop state (not part of the project)
 handoff.md
 PLAN.md
@@ -144,13 +152,17 @@ ralph/
  * @returns {Array<{ rel: string, content: string, alt?: string, note?: string, keep?: boolean, ownMarker?: string }>}
  */
 export function plannedFiles(cfg, repo) {
-  const vars = { ...cfg, labels: cfg.github.labels, names: agentNames(cfg), safePointSnippet: safePointSnippet() };
+  const names = agentNames(cfg);
+  const vars = { ...cfg, labels: cfg.github.labels, names, safePointSnippet: safePointSnippet() };
   const t = (p) => fs.readFileSync(path.join(TEMPLATES, p), 'utf8');
+  // One reviewer template, two agents: the same model at two effort levels (effort is keyed by agent name).
+  const reviewer = (self) => render(t('agents/diff-reviewer.agent.md'), { ...vars, self });
   return [
     { rel: '.github/agents/orchestrator.agent.md', content: render(t('agents/orchestrator.agent.md'), vars) },
     { rel: '.github/agents/architect.agent.md', content: render(t('agents/architect.agent.md'), vars) },
     { rel: '.github/agents/builder.agent.md', content: render(t('agents/builder.agent.md'), vars) },
-    { rel: '.github/agents/diff-reviewer.agent.md', content: render(t('agents/diff-reviewer.agent.md'), vars) },
+    { rel: '.github/agents/diff-reviewer.agent.md', content: reviewer({ name: names.reviewer, scope: REVIEWER_SCOPE.reviewer }) },
+    { rel: '.github/agents/deep-reviewer.agent.md', content: reviewer({ name: names.deepReviewer, scope: REVIEWER_SCOPE.deepReviewer }) },
     // An existing copilot-instructions.md is the project's own: never overwritten without --force.
     { rel: '.github/copilot-instructions.md', content: t('copilot-instructions.md'), alt: '.goal-loop/copilot-instructions.goal-loop.md',
       note: 'merge it into your existing .github/copilot-instructions.md', ownMarker: '# Standing orders' },
@@ -218,7 +230,7 @@ export async function checkPrerequisites(log) {
   return missing;
 }
 
-const AGENT_FILES = { architect: 'architect', builder: 'builder', reviewer: 'diff-reviewer' };
+const AGENT_FILES = { architect: 'architect', builder: 'builder', reviewer: 'diff-reviewer', deepReviewer: 'deep-reviewer' };
 
 /** The `name:` in an agent file's frontmatter, or null (no file, no frontmatter, or no name). */
 export function agentFileName(file) {
@@ -254,14 +266,14 @@ export function copilotSettingsFile(env = process.env) {
 
 /**
  * Set the subagents' reasoning effort in Copilot's user settings:
- * subagents.agents.<agent name>.effortLevel for the Architect, Builder and Diff Reviewer.
+ * subagents.agents.<agent name>.effortLevel for the Architect, Builder, Diff Reviewer and Deep Reviewer.
  * The Orchestrator is the main session: its effort is the chat's model picker (persistent mode)
  * or --reasoning-effort (Ralph mode). Only the kit's own agent names are touched; the file as it
  * was before the kit first changed it is kept as settings.json.bak-copilot-forever. 'inherit'
  * removes the kit's entry. A file that is not valid JSON, or whose subagents setting is not an
  * object, is left alone with a warning.
  */
-export function applyEffortSettings(cfg, log, { dryRun = false, file = copilotSettingsFile(), roles = ['architect', 'builder', 'reviewer'] } = {}) {
+export function applyEffortSettings(cfg, log, { dryRun = false, file = copilotSettingsFile(), roles = ['architect', 'builder', 'reviewer', 'deepReviewer'] } = {}) {
   const names = agentNames(cfg);
   let text = '';
   let data = {};

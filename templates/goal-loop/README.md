@@ -11,9 +11,10 @@ flowchart TD
   A2 --> Q[("GitHub issue queue")]
   Q --> O["Orchestrator: next batch<br/>(1-3 coupled issues)"]
   O --> B["Builder: one issue,<br/>focused tests"]
-  B --> R["Diff Reviewer<br/>(other model family)"]
-  R -->|"findings (rounds 1-3)"| B
-  R -->|"round 3 not converged"| P["park: needs-human"]
+  B --> R["Diff Reviewer, or Deep Reviewer<br/>for a risky change<br/>(other model family)"]
+  R -->|"blockers (rounds 1-3)"| B
+  R -->|"follow-ups"| F["one follow-up issue<br/>per batch"]
+  R -->|"round 3 still has blockers"| P["park: needs-human"]
   R -->|ready| C["commit"]
   C --> GT["gate.mjs: full tests<br/>receipt bound to commit"]
   GT -->|red| B
@@ -32,7 +33,8 @@ The [Orchestrator map](https://github.com/seangalliher/copilot-forever/blob/main
 | `.github/agents/orchestrator.agent.md` | Runs the loop: plan approval, batches, delegation, review rounds, gate, PRs, closure, handoff, stop file, caps, and copilot-forever's safe-point rule for log trims. |
 | `.github/agents/architect.agent.md` | Goal intake (plan and issues with acceptance criteria and dependencies), verify-first build prompts, failure triage. Never edits code. |
 | `.github/agents/builder.agent.md` | Implements one issue with focused tests. Makes no architectural decisions, never commits. |
-| `.github/agents/diff-reviewer.agent.md` | Adversarial review of the staged diff: "does the next consumer accept this change?" Read-only tools. |
+| `.github/agents/diff-reviewer.agent.md` | Adversarial review of the staged diff: "does the next consumer accept this change?" Sorts findings into blockers (which start a repair round) and follow-ups (which go to one follow-up issue per batch). Round 1 of an ordinary change and every delta round, which reviews only the repair diff. Read-only tools. |
+| `.github/agents/deep-reviewer.agent.md` | The same reviewer under its own name, so it can run at a higher effort: round 1 of a risky change (security or privacy, untrusted input, stored data, a shared contract, CI and deploy). |
 | `.github/copilot-instructions.md` | Shared standing orders: evidence standard, focused tests vs the gate, no `git add -A`, deletion check, faithful reporting, scope and escalation. If you already have this file, bootstrap leaves it alone and writes `.goal-loop/copilot-instructions.goal-loop.md` for you to merge. |
 | `.goal-loop/config.json` | Models per role, gate command, caps, branch prefix, merge policy, labels. |
 | `.goal-loop/gate.mjs` | The gate: runs `gate.command` on a clean committed tree and writes a receipt. No dependencies. |
@@ -77,15 +79,17 @@ Preview everything first with `--dry-run`, which writes nothing. `npx copilot-fo
 | `models.orchestrator` / `architect` / `builder` | `claude-sonnet-5.5` (all three) | Written into each agent's `model:` line and passed explicitly on every delegation. |
 | `models.reviewer` / `reviewerFallback` | `gpt-6.1-sol` / `gpt-6-luna` | Must be a different model family from the builder; bootstrap refuses otherwise (`--allow-same-family` overrides, not recommended). |
 | `effort.orchestrator` | `high` | The Orchestrator is the main session: set this level in the chat's model picker (persistent mode); Ralph mode passes it as `--reasoning-effort`. |
-| `effort.architect` / `builder` / `reviewer` | `max` / `high` / `max` | Reasoning effort per subagent. The bootstrap writes them to Copilot's user settings (`~/.copilot/settings.json`, `subagents.agents.<agent name>.effortLevel`), touching only the kit's own agent names and keeping your file as it was before the first change as `settings.json.bak-copilot-forever`. An agent file kept with an older name (a rerun without `--force`) gets no entry and a warning. `--no-effort` (on `bootstrap.mjs` and `copilot-forever goal-loop`) skips this; `/subagents` changes it by hand. Levels: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, or `inherit` (the parent session's). Max where judgement is the product (the plan, the review), High where the spec and the review carry the quality (building, coordinating). |
-| `agents.namePrefix` | `Goal ` | Prefix for the agents' names: Goal Orchestrator, Goal Architect, Goal Builder, Goal Diff Reviewer. Copilot keys the effort settings by agent name for the whole user, so the prefix keeps them apart from agents of the same name in your other repositories. |
+| `effort.architect` / `builder` / `reviewer` / `deepReviewer` | `max` / `high` / `high` / `max` | Reasoning effort per subagent. The bootstrap writes them to Copilot's user settings (`~/.copilot/settings.json`, `subagents.agents.<agent name>.effortLevel`), touching only the kit's own agent names and keeping your file as it was before the first change as `settings.json.bak-copilot-forever`. An agent file kept with an older name (a rerun without `--force`) gets no entry and a warning. `--no-effort` (on `bootstrap.mjs` and `copilot-forever goal-loop`) skips this; `/subagents` changes it by hand. Levels: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, or `inherit` (the parent session's). Max where judgement is the product (the plan, the review of a risky change), High where the spec and the review carry the quality (building, coordinating, everyday review). |
+| `agents.namePrefix` | `Goal ` | Prefix for the agents' names: Goal Orchestrator, Goal Architect, Goal Builder, Goal Diff Reviewer, Goal Deep Reviewer. Copilot keys the effort settings by agent name for the whole user, so the prefix keeps them apart from agents of the same name in your other repositories. |
 | `gate.command` | `npm test` | Your repository's full test command. |
-| `gate.timeoutMinutes` | `30` | The gate fails when the command runs longer. |
+| `gate.timeoutMinutes` | `30` | The gate fails when the command runs longer, and stops the command and everything it started. |
+| `review.firstRoundMinutes` / `deltaRoundMinutes` | `15` / `8` | Time budgets the Orchestrator gives the reviewer for round 1 and for a delta round (which reviews only the repair diff). When the budget runs out, the reviewer reports what it checked and what it did not. |
+| `commands.timeoutMinutes` | `10` | The longest any agent waits on a single command (the gate has its own limit). A command that hangs is stopped and reported as failed. |
 | `tests.focused` | `npm test -- <test file>` | How the Builder runs focused tests; shown in briefs. |
 | `caps.maxIssuesPerPlan` | `12` | At most this many issues filed from one plan. |
 | `caps.maxBatchesPerRun` | `8` | The Orchestrator stops after this many batches and writes a handoff. |
 | `caps.maxBatchSize` | `3` | At most this many tightly coupled issues per batch (3 or less). |
-| `caps.maxReviewRounds` | `3` | After this many review rounds the issue is parked for a human. |
+| `caps.maxReviewRounds` | `3` | After this many review rounds with blockers still open, the issue is parked for a human. Follow-ups never start a round. |
 | `caps.maxDiscoveredIssuesPerRun` | `3` | New issues the loop may file for problems it finds along the way. |
 | `github.branchPrefix` | `goal-loop/` | Batch branches. The loop never pushes to the default branch. |
 | `github.mergePolicy` | `human` | `human`: you merge PRs. `agent-after-green`: the Orchestrator merges its own PR after green CI checks and a matching gate receipt (never auto-merge, never admin). |
@@ -149,7 +153,7 @@ copilot -p "Ralph mode: read .goal-loop/ralph/run-003-batch-<time>.prompt.md and
         --usage-output-file .goal-loop/ralph/<run>.usage.json --share .goal-loop/ralph/<run>.transcript.md
 ```
 
-The Orchestrator then delegates to the Architect, Builder and Diff Reviewer with their own models, as in the persistent session.
+The Orchestrator then delegates to the Architect, Builder and Diff Reviewer (or Deep Reviewer) with their own models, as in the persistent session.
 
 **Logs**, all under `.goal-loop/ralph/` (gitignored): `runs.jsonl` has one line per run (step, start, end, exit code, timed out, issues and PRs touched, open issues before and after, progress), plus each run's output log, usage file and transcript. `runner.log` has the runner's own lines.
 

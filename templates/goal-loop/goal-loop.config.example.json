@@ -10,7 +10,8 @@
     "orchestrator": "high",
     "architect": "max",
     "builder": "high",
-    "reviewer": "max"
+    "reviewer": "high",
+    "deepReviewer": "max"
   },
   "agents": {
     "namePrefix": "Goal "
@@ -21,6 +22,13 @@
   },
   "tests": {
     "focused": "npm test -- <test file>"
+  },
+  "review": {
+    "firstRoundMinutes": 15,
+    "deltaRoundMinutes": 8
+  },
+  "commands": {
+    "timeoutMinutes": 10
   },
   "caps": {
     "maxIssuesPerPlan": 12,

@@ -126,7 +126,7 @@ The human approved \`.goal-loop/PLAN.md\` (the runner checked \`.goal-loop/PLAN.
     batch: `
 ## This run: one batch
 
-Read the latest addendum in \`.goal-loop/handoff.md\`, then the open \`${cfg.github.labels.queue}\` issues. Complete **at most one batch** by **Phase 2** of your agent file: Builder (\`${cfg.models.builder}\`), focused tests, Diff Reviewer (\`${cfg.models.reviewer}\`, fallback \`${cfg.models.reviewerFallback}\`), review rounds (park after round ${cfg.caps.maxReviewRounds}), one gate with \`node .goal-loop/gate.mjs\`, push the branch, one PR, merge policy \`${cfg.github.mergePolicy}\`, verified closure.
+Read the latest addendum in \`.goal-loop/handoff.md\`, then the open \`${cfg.github.labels.queue}\` issues. Complete **at most one batch** by **Phase 2** of your agent file: Builder (\`${cfg.models.builder}\`), focused tests, Diff Reviewer or, for a risky change, Deep Reviewer (\`${cfg.models.reviewer}\`, fallback \`${cfg.models.reviewerFallback}\`), repair rounds for blockers only with follow-ups to one follow-up issue (park after round ${cfg.caps.maxReviewRounds}), one gate with \`node .goal-loop/gate.mjs\`, push the branch, one PR, merge policy \`${cfg.github.mergePolicy}\`, verified closure.
 
 If a batch from an earlier run is half done (see the handoff), finish that one instead of starting another. If no batch can start, because every remaining issue depends on an unmerged PR or is parked, say so in the handoff and end without changes. Do not start a second batch.
 `,
