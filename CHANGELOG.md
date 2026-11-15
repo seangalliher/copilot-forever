@@ -4,6 +4,16 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Added
+
+- **Rigor profiles: the loop sizes its process to the repository.** The same process that catches real bugs in a large system is overhead on a small app, where a single agent session is faster. Changes:
+  - `setup` counts what git tracks (code files, test files, package manifests) and picks a profile, `app`, `service` or `system`, written to `rigor.profile` in `.goal-loop/config.json` with the reason. `--profile` (on `setup`, `goal-loop` and `bootstrap.mjs`) sets it. Each profile is a preset of existing settings (Diff Reviewer effort, review time budgets, build prompts, gate timeout) between the kit's defaults and your own values; `service` is the old defaults, and the Deep Reviewer stays at `max` in all three. The written config leaves out values the profile sets, so a hand-edited `rigor.profile` or a later preset change applies; a value you add overrides it. Switching an existing repository needs `--profile <p> --force`.
+  - Each issue starts at the profile's tier (light, standard or full), or the plan's new per-issue **Rigor** line. The tier sets which build-prompt triggers apply, who reviews round 1 and how widely focused tests run.
+  - The Orchestrator raises an issue's tier on evidence (E1 to E5: risk, a repair that still has blockers, a red gate, a design hard stop, a break outside the issue's files), never lowers it, and records each raise in the handoff's new **Rigor** ledger. After `rigor.escalateBaseAfter` (2) raises in a run (one issue raised twice counts two), the base tier goes up for the rest of the run. A run with no raises recommends a lighter profile.
+  - The cross-family reviewer, the gate, screenshots, the round cap, PRs only and the STOP file are the same at every tier.
+  - The README has a new **When to use it, and when not to** section. The demo is pinned to the `app` profile.
+  - **To upgrade a repository:** `setup --force` re-renders the agents and detects a profile; an existing config keeps its own values.
+
 ### Changed
 
 - **Faster review in the goal loop.** In the first public LoopBoard run, the Diff Reviewer took about 60% of agent time (24 runs at max effort, 4 h 46 m), and two polish-heavy issues used six review rounds each. The changes:

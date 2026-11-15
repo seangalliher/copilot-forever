@@ -13,6 +13,10 @@
     "reviewer": "high",
     "deepReviewer": "max"
   },
+  "rigor": {
+    "profile": "auto",
+    "escalateBaseAfter": 2
+  },
   "agents": {
     "namePrefix": "Goal "
   },

@@ -1,18 +1,28 @@
 # Demo: LoopBoard, built by the goal loop
 
-This demo builds **LoopBoard** ([GOAL.md](GOAL.md)), a local-first kanban board that runs in the browser, from an empty GitHub repository (`seangalliher/loopboard`). Everything runs in GitHub Copilot. Expected loop time: a few hours for about 10 to 12 issues. [VIDEO-SCRIPT.md](VIDEO-SCRIPT.md) is the video built around this run.
+This demo builds **LoopBoard** ([GOAL.md](GOAL.md)), a local-first kanban board that runs in the browser, from an empty GitHub repository (`seangalliher/loopboard`). Everything runs in GitHub Copilot. Earlier runs on earlier versions of the goal took about 8 and 12 hours of working time ([the record](../docs/one-shot-comparison.md)); the `app` profile is meant to cut that. [VIDEO-SCRIPT.md](VIDEO-SCRIPT.md) is the video built around this run.
 
-Models ([goal-loop.config.json](goal-loop.config.json)): `claude-sonnet-5.5` for the Orchestrator, Architect and Builder; `gpt-6.1-sol` for the Diff Reviewer and Deep Reviewer (fallback `gpt-6-luna`, also not the builder's family). The Diff Reviewer runs at high effort; the Deep Reviewer, at max, takes round 1 of risky changes. The Architect runs at high effort and writes a build prompt only on a stated trigger (at most 3 per run, under 4 KB each). The goal sets a design bar, and every UI change is reviewed on screenshots (light and dark, desktop and phone) that also appear in its PR.
+Models ([goal-loop.config.json](goal-loop.config.json)): `claude-sonnet-5.5` for the Orchestrator, Architect and Builder; `gpt-6.1-sol` for the Diff Reviewer and Deep Reviewer (fallback `gpt-6-luna`, also not the builder's family). On the `app` profile, the Diff Reviewer runs at medium effort with 10-minute review rounds; the Deep Reviewer, at max, takes round 1 of any change raised for risk. The Architect runs at high effort and writes a build prompt only after a Builder hard stop (at most 1 per run, under 4 KB). The goal sets a design bar, and every UI change is reviewed on screenshots (light and dark, desktop and phone) that also appear in its PR.
+
+LoopBoard is small, so the demo runs on the light `app` [rigor profile](../templates/goal-loop/README.md#rigor-profiles): issues start at the light tier and are raised only on evidence. An app this size could also be built by a single agent session in minutes. The demo shows how the loop works, not where it pays off; see [When to use it](../README.md#when-to-use-it-and-when-not-to).
 
 The same goal runs in either mode. Steps 1 to 7 are shared; then follow **A** (persistent session, the one in the video) or **B** (Ralph loop). To show both, use two repositories, for example `loopboard` and `loopboard-ralph`.
 
-The demo config differs from the kit's defaults in three ways, all for the video:
+The demo config differs from the kit's defaults in these ways:
 
 | Setting | Demo | Default | Why |
 |---|---|---|---|
+| `rigor.profile` | `app` | `auto` (an empty repository is detected as `app` too) | Pinned, so the demo runs the same once the repository has grown. |
 | `github.mergePolicy` | `agent-after-green` | `human` | The loop merges its own PRs after green CI and a matching gate receipt, so it can run unattended. It still never pushes to the default branch and never uses auto-merge. |
 | `keepAlive.port` | `47811` | `47801` | Leaves 47801 free for an agent host you already run. |
 | `keepAlive.thresholdMiB` | `25` | `400` | A log trim happens within the recording. It becomes `trim.thresholdMiB` in `loopboard/.goal-loop/copilot-forever.config.json`; set it back to `400` there after recording. |
+| `effort.reviewer` | `medium` (from the `app` profile) | `high` | A small app: everyday reviews need less depth. Risky changes still go to the Deep Reviewer at `max`. |
+| `review.firstRoundMinutes` / `deltaRoundMinutes` | `10` / `5` (from the `app` profile) | `15` / `8` | Small diffs. |
+| `buildPrompts.maxPerRun` | `1` (from the `app` profile) | `3` | The issue is the brief; a build prompt only after a Builder hard stop. |
+| `gate.timeoutMinutes` | `15` | `30` | The demo's test suite runs in seconds; a hang fails sooner. |
+| `tests.focused` | `npx vitest run <test file>` | `npm test -- <test file>` | The demo app's test runner. |
+| `visual.setup` | `scripts/visual-setup.mjs` | `""` | Adds sample cards before each screenshot (the app's first issue writes the script). |
+| `caps.maxIssuesPerPlan` / `maxDiscoveredIssuesPerRun` | `10` / `2` | `12` / `3` | A small goal: fewer issues keep the run short. |
 
 ## What you need
 

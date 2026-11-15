@@ -534,7 +534,7 @@ test('templates: the issue is the brief; build prompts need a trigger, a size an
   const byName = Object.fromEntries(plannedFiles(cfg, '/tmp/my-app').map((f) => [f.rel, f.content]));
   const orch = byName['.github/agents/orchestrator.agent.md'];
   assert.match(orch, /\*\*The issue is the brief\.\*\*/);
-  assert.match(orch, /allowed only on one of these triggers/);
+  assert.match(orch, /allowed only on a trigger the issue.s tier allows/);
   assert.match(orch, /repair rounds are never triggers/);
   assert.match(orch, /\*\*Build prompts\*\* ledger/);
   assert.match(orch, /At most 3 build prompts per run/);

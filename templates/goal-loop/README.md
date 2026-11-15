@@ -81,6 +81,8 @@ Preview everything first with `--dry-run`, which writes nothing. `npx copilot-fo
 | `models.reviewer` / `reviewerFallback` | `gpt-6.1-sol` / `gpt-6-luna` | Must be a different model family from the builder; bootstrap refuses otherwise (`--allow-same-family` overrides, not recommended). |
 | `effort.orchestrator` | `high` | The Orchestrator is the main session: set this level in the chat's model picker (persistent mode); Ralph mode passes it as `--reasoning-effort`. |
 | `effort.architect` / `builder` / `reviewer` / `deepReviewer` | `high` / `high` / `high` / `max` | Reasoning effort per subagent. The bootstrap writes them to Copilot's user settings (`~/.copilot/settings.json`, `subagents.agents.<agent name>.effortLevel`), touching only the kit's own agent names and keeping your file as it was before the first change as `settings.json.bak-copilot-forever`. An agent file kept with an older name (a rerun without `--force`) gets no entry and a warning. `--no-effort` (on `bootstrap.mjs` and `copilot-forever goal-loop`) skips this; `/subagents` changes it by hand. Levels: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, or `inherit` (the parent session's). Max where judgement is the product (the review of a risky change), High elsewhere. The Architect was Max until a run where it wrote a build prompt for every issue and repair round and took 76% of the agents' time; its plan is reviewed by you at approval, so High is enough. |
+| `rigor.profile` | `auto` | `app`, `service` or `system`: how much process the loop spends per issue (see [Rigor profiles](#rigor-profiles)). `auto` is replaced at setup by the profile detected from the repository. `setup --profile <p> --force` switches it. |
+| `rigor.escalateBaseAfter` | `2` | After this many raises in a run (one issue raised twice counts two), issues start one tier higher for the rest of the run. |
 | `agents.namePrefix` | `Goal ` | Prefix for the agents' names: Goal Orchestrator, Goal Architect, Goal Builder, Goal Diff Reviewer, Goal Deep Reviewer. Copilot keys the effort settings by agent name for the whole user, so the prefix keeps them apart from agents of the same name in your other repositories. |
 | `gate.command` | `npm test` | Your repository's full test command. |
 | `gate.timeoutMinutes` | `30` | The gate fails when the command runs longer, and stops the command and everything it started. |
@@ -99,6 +101,32 @@ Preview everything first with `--dry-run`, which writes nothing. `npx copilot-fo
 | `github.mergePolicy` | `human` | `human`: you merge PRs. `agent-after-green`: the Orchestrator merges its own PR after green CI checks and a matching gate receipt (never auto-merge, never admin). |
 | `github.labels` | `goal-loop`, `goal-loop:in-progress`, `goal-loop:needs-human` | The queue, the batch in progress, and parked issues. |
 | `keepAlive.port` / `thresholdMiB` | `47801` / `400` | Written into the copilot-forever config. |
+
+## Rigor profiles
+
+A small app and a large system need different amounts of process. Planning, review rounds and deep reviews that catch real bugs in a system with thousands of tests are mostly overhead on a weekend app. The loop sizes its process in two steps.
+
+**1. A profile per repository, picked at setup.** `setup` counts what git tracks: code files, test files, and package manifests (`package.json`, `pyproject.toml`, `go.mod`, `Cargo.toml` and the like; each manifest counts as a package). Files under `node_modules/`, `vendor/`, `third_party/`, `dist/`, `build/` and `.goal-loop/` are skipped. The Deep Reviewer stays at `max` in every profile: it reviews the risky changes. Reaching any one number is enough:
+
+| Profile | Picked when | Issues start at | Settings it changes from the defaults |
+|---|---|---|---|
+| `app` | below the `service` numbers, including a new, empty repository | light | `effort.reviewer` `medium`; review rounds 10 / 5 minutes; 1 build prompt per run |
+| `service` | 100 code files, 25 test files or 2 packages | standard | none: the defaults in this README |
+| `system` | 1,000 code files, 200 test files or 6 packages | full | review rounds 25 / 10 minutes; 6 build prompts per run, up to 8 KB and 15 minutes each; `gate.timeoutMinutes` 120 |
+
+Setup says which profile it picked and why. `.goal-loop/config.json` leaves out the values the profile sets, so changing `rigor.profile` there by hand takes effect on the next setup run. Add one of those keys to override the profile; your own value wins. `setup --profile <app|service|system> --force` switches profile and also drops your overrides of the profile's values, so the new one applies in full; your other settings stay.
+
+**2. A tier per issue, raised on evidence.** Each issue starts at the profile's tier, or higher where the plan's **Rigor** line says so (the Architect marks risky issues).
+
+| | light | standard | full |
+|---|---|---|---|
+| Build prompt | only after a Builder hard stop | also for an interface later issues depend on, or a premise the code contradicts | also for a change to code other modules call |
+| Round 1 review | Diff Reviewer | Deep Reviewer for a risky change, else Diff Reviewer | Deep Reviewer, checking the changed code's callers |
+| Focused tests | the issue's | the issue's | the issue's and its direct consumers' |
+
+The Orchestrator raises an issue one tier, and never lowers it, when the change turns out to be risky (security, untrusted input, stored data, a shared interface, CI), a repair still has blockers, the gate goes red because of it, the Builder stops on a design decision, or something breaks outside the issue's files. Every raise goes into the handoff with its evidence. After `rigor.escalateBaseAfter` raises in one run (one issue raised twice counts two), issues start a tier higher for the rest of the run, and the handoff recommends a heavier profile. When five or more issues ran with no raise and no round-1 blocker, the final addendum says the profile could be lighter. Only you change the profile.
+
+**What every tier keeps:** the reviewer from another model family, the receipted gate per batch, screenshots for UI changes, the round cap, PRs only, the STOP file and plan approval. Rigor sizes the work around them, never the safety.
 
 ## Safe defaults
 
@@ -221,4 +249,4 @@ It is distilled from a loop that ran a large project for months; the parts that 
 
 ## Try it
 
-[The LoopBoard demo](https://github.com/seangalliher/copilot-forever/blob/main/demo/README.md) builds a local-first kanban board from an empty repository in a few hours of loop time, in either mode.
+[The LoopBoard demo](https://github.com/seangalliher/copilot-forever/blob/main/demo/README.md) builds a local-first kanban board from an empty repository, in either mode. Earlier runs took about 8 and 12 hours of working time ([the record](https://github.com/seangalliher/copilot-forever/blob/main/docs/one-shot-comparison.md)); a single agent session builds an app that small in minutes, so treat it as a tour of the loop, not a reason to use it.

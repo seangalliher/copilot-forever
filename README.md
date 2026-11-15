@@ -4,7 +4,7 @@
 
 By **Sean Galliher**. MIT licensed.
 
-> **Headline demo: [LoopBoard](https://github.com/seangalliher/copilot-forever/blob/main/demo/README.md).** A local-first kanban board built from an empty repository (`seangalliher/loopboard`) in a few hours of loop time. The only human input is the goal and one plan approval. The [video script](https://github.com/seangalliher/copilot-forever/blob/main/demo/VIDEO-SCRIPT.md) walks through the whole solution.
+> **Try it in an afternoon: [LoopBoard](https://github.com/seangalliher/copilot-forever/blob/main/demo/README.md).** A local-first kanban board built from an empty repository (`seangalliher/loopboard`) on the light `app` profile. The only human input is the goal and one plan approval. It shows the loop working end to end. A single agent session could build an app this small too (see [When to use it](#when-to-use-it-and-when-not-to)); the loop pays off on bigger systems and longer queues. The [video script](https://github.com/seangalliher/copilot-forever/blob/main/demo/VIDEO-SCRIPT.md) walks through the whole solution.
 
 The core is the **agent team**: an Architect that plans and files issues, a Builder, a Diff Reviewer on a different model family (with a deeper pass for risky changes), and an Orchestrator with review rounds and one receipted test gate per batch. It runs in either of two modes (see [Persistent session or Ralph loop?](#persistent-session-or-ralph-loop)). The repository has two layers; use the first on its own, or both together:
 
@@ -26,6 +26,24 @@ copilot-forever setup
 `setup` checks your tools and says how to fix any that are missing. It adds the agents and the loop's files to the repository, then prints the remaining steps in order. One of them is `copilot-forever protect`, which makes GitHub require a pull request for every change to your default branch. To look first without installing, run `npx copilot-forever setup --dry-run`, which changes nothing. To work from a clone instead: `git clone https://github.com/seangalliher/copilot-forever.git && node copilot-forever/bootstrap.mjs --repo path/to/your-repo`.
 
 The rest of this README covers the keep-alive kit. The goal loop is documented in [templates/goal-loop/README.md](templates/goal-loop/README.md), and the [Orchestrator map](https://github.com/seangalliher/copilot-forever/blob/main/docs/orchestrator-map.md) shows how it works end to end: every phase, role, decision point and handoff, with diagrams.
+
+## When to use it, and when not to
+
+The loop trades speed for checked work: a plan you approve, issues, a reviewer from another model family, a test gate and a pull request for every change. That pays off when work runs for hours or days, a mistake in one place breaks another, and nobody can watch every step. Where none of that holds, the same process is overhead, and a single agent session is faster.
+
+| Use the goal loop when | Use a single agent session instead when |
+|---|---|
+| The work is a queue of issues that takes many hours or days | The work fits in one sitting, about an hour or two |
+| It should run unattended, overnight or over a weekend | You want to watch and steer every step |
+| The codebase is too big for one context window, and changes break things far away | The change is local and easy to check by eye |
+| There is a test suite to gate on (or the first issue can create one) | There are no tests, and none are wanted yet |
+| Correctness matters more than speed: a product, a library, shared infrastructure | A prototype or a throwaway, or the design is still changing every hour |
+
+An example from building the demo ([the record](docs/one-shot-comparison.md)): one prompt to a single agent session on the same model the loop's Builder uses built the LoopBoard app, with tests and the design bar, in about 11 minutes for $1.59. The loop's two earlier runs, on earlier versions of the goal, took about 8 and 12 hours of working time. For an app that size, the single session is the right tool. The loop was built for the other end: a large multi-agent system where a single session cannot hold the whole system in view and every change has to pass the full suite.
+
+**The two layers are separate choices.** The keep-alive kit is only worth it for a session that has to run for many hours or days. The goal loop can run without it in [Ralph mode](#persistent-session-or-ralph-loop).
+
+**The loop sizes its process to the repository.** `setup` reads what the repository holds (code files, test files, packages) and picks a **rigor profile**: `app`, `service` or `system`. The profile sets the tier each issue starts at: light, standard or full. The Orchestrator raises an issue's tier on evidence, such as a risky change, a repair that still has blockers, a red gate, or a break outside the issue's files. After `rigor.escalateBaseAfter` raises in a run (2 by default; one issue raised twice counts two), it raises the starting tier for the rest of the run. The reviewer from another model family, the gate, PRs only and the caps are the same at every tier. See [Rigor profiles](templates/goal-loop/README.md#rigor-profiles).
 
 ## The keep-alive kit
 
@@ -278,6 +296,7 @@ The goal loop adds its own:
 - **Agents follow instructions; they are not enforced by code.** Caps, the STOP file, plan approval and the merge policy are rules in the agent files. The gate script, the reviewer-family check in bootstrap, branch protection on GitHub and the PR-only workflow are the hard guards. Turn on branch protection for the default branch (require a PR and passing checks) so a misbehaving agent cannot push to it.
 - **Model ids change.** The default models in the config are the ones tested at the time of writing. Check that your Copilot plan offers them, and pick a reviewer from a different vendor than the builder.
 - **Young.** The goal-loop templates are distilled from a loop that ran for months; this generic version has merged three batches of one app so far. Expect to tune the agent files for your own repository.
+- **Not for small jobs.** On an app that fits in one sitting, a single agent session is faster and cheaper. See [When to use it](#when-to-use-it-and-when-not-to).
 - **Cost.** A loop that runs for hours uses premium requests continuously. Watch your Copilot usage on the first runs, and keep `caps.maxBatchesPerRun` low until you know your rate.
 
 ## Persistent session or Ralph loop?

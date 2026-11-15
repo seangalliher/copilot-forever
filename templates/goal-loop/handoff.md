@@ -10,7 +10,8 @@ Template (copy for each addendum):
 - **Why this addendum:** batch done | safe point | log trim | stop file | cap reached | blocked | done
 - **Goal:** .goal-loop/GOAL.md; plan .goal-loop/PLAN.md (approved <time>)
 - **Run counts:** batches <n> of <caps.maxBatchesPerRun>; issues filed <n>; discovered issues filed <n>; build prompts <n> of <buildPrompts.maxPerRun>
-- **Build prompts:** #<n>: trigger <a | b | c>, <one sentence of evidence>, <size> bytes (used | discarded); or none
+- **Rigor:** profile <rigor.profile>, base tier <light | standard | full> (raised for this run: <yes, after #<n>, #<n> | no>); raises: #<n>: <from> to <to>, <E1-E5>, <one sentence of evidence>; or none
+- **Build prompts:** #<n>: trigger <a | b | c | d>, <one sentence of evidence>, <size> bytes (used | discarded); or none
 - **Cost warning:** <the status file's cost_warning and what you cut back>, or none
 - **Merged:** #<pr> (closes #<n>, #<n>), ...
 - **Open PRs:** #<pr>: <state, CI, what it waits for>
