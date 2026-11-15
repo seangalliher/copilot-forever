@@ -2,7 +2,7 @@
 
 This demo builds **LoopBoard** ([GOAL.md](GOAL.md)), a local-first kanban board that runs in the browser, from an empty GitHub repository (`seangalliher/loopboard`). Everything runs in GitHub Copilot. Expected loop time: a few hours for about 10 to 12 issues. [VIDEO-SCRIPT.md](VIDEO-SCRIPT.md) is the video built around this run.
 
-Models ([goal-loop.config.json](goal-loop.config.json)): `claude-sonnet-5.5` for the Orchestrator, Architect and Builder; `gpt-6.1-sol` for the Diff Reviewer and Deep Reviewer (fallback `gpt-6-luna`, also not the builder's family). The Diff Reviewer runs at high effort; the Deep Reviewer, at max, takes round 1 of risky changes.
+Models ([goal-loop.config.json](goal-loop.config.json)): `claude-sonnet-5.5` for the Orchestrator, Architect and Builder; `gpt-6.1-sol` for the Diff Reviewer and Deep Reviewer (fallback `gpt-6-luna`, also not the builder's family). The Diff Reviewer runs at high effort; the Deep Reviewer, at max, takes round 1 of risky changes. The Architect runs at high effort and writes a build prompt only on a stated trigger (at most 3 per run, under 4 KB each). The goal sets a design bar, and every UI change is reviewed on screenshots (light and dark, desktop and phone) that also appear in its PR.
 
 The same goal runs in either mode. Steps 1 to 7 are shared; then follow **A** (persistent session, the one in the video) or **B** (Ralph loop). To show both, use two repositories, for example `loopboard` and `loopboard-ralph`.
 

@@ -94,6 +94,15 @@ export const DEFAULTS = Object.freeze({
       'the completion notification was not delivered. Check the output of that work now. For anything still running, ' +
       'wait in the foreground (a sync wait or a read with a timeout) instead of ending the turn.',
   },
+  // Cost check: during a run, the watcher reads the session log (at most every checkEveryMinutes)
+  // and warns once per role when one subagent role other than the builder takes more than
+  // maxRoleSharePct of the agents' time, after at least minAgentMinutes of it. The warning also
+  // goes into the status file (cost_warning), where the agent reads it. 0 = off.
+  budget: {
+    maxRoleSharePct: 40,
+    minAgentMinutes: 60,
+    checkEveryMinutes: 30,
+  },
   notify: true,
   // Refuse to trim when `copilot --version` reports a major version other than these.
   copilot: {
@@ -167,6 +176,8 @@ export function validate(cfg) {
   if (typeof s.enabled !== 'boolean') p.push('stall.enabled must be true or false');
   for (const k of ['quietMinutes', 'maxTries', 'maxPerDay']) if (!isPosInt(s[k]) || s[k] < 1) p.push(`stall.${k} must be a positive integer`);
   if (typeof s.text !== 'string' || !s.text.trim()) p.push('stall.text must be non-empty');
+  for (const k of ['maxRoleSharePct', 'minAgentMinutes', 'checkEveryMinutes']) if (!isPosInt(cfg.budget?.[k])) p.push(`budget.${k} must be a non-negative integer`);
+  if (cfg.budget?.maxRoleSharePct > 100) p.push('budget.maxRoleSharePct must be 100 or less (0 = off)');
   if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(cfg.instanceName)) p.push('instanceName may use letters, digits, . _ - (max 64)');
   return p;
 }
@@ -210,6 +221,7 @@ export function resolveConfig(raw, baseDir, file = null) {
   cfg.staleStateFile = path.join(cfg.stateDir, `stale-${cfg.instanceName}.json`);
   cfg.sharedStateFile = path.join(cfg.stateDir, `shared-${cfg.instanceName}.json`);
   cfg.pendingContinueFile = path.join(cfg.stateDir, `pending-continue-${cfg.instanceName}.json`);
+  cfg.costStateFile = path.join(cfg.stateDir, `cost-${cfg.instanceName}.json`);
   cfg.installMarker = path.join(cfg.stateDir, `installed-${cfg.instanceName}.json`);
   return cfg;
 }

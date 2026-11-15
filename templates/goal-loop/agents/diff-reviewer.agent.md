@@ -41,6 +41,15 @@ Do not rerun the Builder's focused tests: their passing is the author's evidence
 - **Size**: is there code the issue does not need (an option or setting nobody asked for, an abstraction with one user, handling for a case that cannot occur, a change to neighbouring code), or a much shorter way to the same behaviour? Is something the change made unused still there? Name the lines to delete.
 - **Assumptions**: does each assumption in the Builder's report fit the issue and the code? An assumption that changes what the issue asks for is a finding.
 
+## Visual check (round 1 of a change to what the user sees)
+
+You are given a screenshot folder (`.goal-loop/shots/<issue>/`: light and dark, desktop and phone width). Look at every image and judge it against the **Design** section of `.goal-loop/PLAN.md`: its tokens (type, spacing, colour, radius) and its patterns. Report what you see, image by image, in one line each. When the screenshots are missing or older than the candidate, take them: `node .goal-loop/screenshots.mjs --label <issue>`.
+
+- **Blocker**: a pattern the plan or the issue's acceptance criteria require is missing or broken (a form that should open inline is always open, a native file input shows, a setting the plan puts in a menu sits bare in a header, no empty state where the plan asks for one); text or controls that overlap, are cut off or unreadable in either theme or at phone width; colours or sizes outside the tokens that make the screen look broken.
+- **Follow-up**: taste beyond the plan: spacing nudges, a nicer icon, smoother motion.
+
+A delta round looks at screenshots only when the repair changed what the user sees.
+
 ## Sort every finding: blocker or follow-up
 
 Only blockers start a repair round, so sort carefully. When in doubt, ask: would the next consumer or user hit this in ordinary use, against what the issue promised?

@@ -8,7 +8,7 @@
   },
   "effort": {
     "orchestrator": "high",
-    "architect": "max",
+    "architect": "high",
     "builder": "high",
     "reviewer": "high",
     "deepReviewer": "max"
@@ -29,6 +29,18 @@
   },
   "commands": {
     "timeoutMinutes": 10
+  },
+  "buildPrompts": {
+    "maxPerRun": 3,
+    "maxBytes": 4096,
+    "minutes": 10
+  },
+  "visual": {
+    "buildCommand": "npm run build",
+    "serveCommand": "npm run preview -- --port 4173 --strictPort",
+    "url": "http://localhost:4173/",
+    "setup": "",
+    "timeoutSeconds": 180
   },
   "caps": {
     "maxIssuesPerPlan": 12,

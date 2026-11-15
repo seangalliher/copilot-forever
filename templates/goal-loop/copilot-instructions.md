@@ -7,7 +7,7 @@ Working the issue queue? Then you must be the Orchestrator agent. If you are not
 ## Evidence standard
 
 - **A claim that something does not exist needs a search you actually ran.** "Nothing calls this", "there is no such option", "that path is unused" are claims, not recollections. Run the search and show the command and its result.
-- **Prefer running something to reading something.** Execute the code path, print the value the consumer receives, query the real data. Reading produces confident wrong answers; a probe produces a fact.
+- **Prefer running something to reading something.** Execute the code path, print the value the consumer receives, query the real data. Reading produces confident wrong answers; a probe produces a fact. (The Builder and reviewers run probes. The Architect searches and reads only what an issue touches; it writes no probes or scripts.)
 - **A probe must prove its own premise.** A check that finds nothing looks the same as a check that never ran. Make it fail loudly when its setup did not discriminate, and show that it can fail.
 - **A subagent's finding is a hypothesis**, including a negative one. Confirm it before you design on it.
 - **A number without a measurement is a guess.** Say which numbers you measured.

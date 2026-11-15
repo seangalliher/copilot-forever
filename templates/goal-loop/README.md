@@ -31,13 +31,14 @@ The [Orchestrator map](https://github.com/seangalliher/copilot-forever/blob/main
 | File | What it is |
 |---|---|
 | `.github/agents/orchestrator.agent.md` | Runs the loop: plan approval, batches, delegation, review rounds, gate, PRs, closure, handoff, stop file, caps, and copilot-forever's safe-point rule for log trims. |
-| `.github/agents/architect.agent.md` | Goal intake (plan and issues with acceptance criteria and dependencies), verify-first build prompts, failure triage. Never edits code. |
+| `.github/agents/architect.agent.md` | Goal intake (plan and issues with acceptance criteria and dependencies, and a Design section with tokens and patterns when there is a UI), a short build prompt only on a stated trigger, failure triage. Never edits code or writes scripts. |
 | `.github/agents/builder.agent.md` | Implements one issue with focused tests. Makes no architectural decisions, never commits. |
 | `.github/agents/diff-reviewer.agent.md` | Adversarial review of the staged diff: "does the next consumer accept this change?" Sorts findings into blockers (which start a repair round) and follow-ups (which go to one follow-up issue per batch). Round 1 of an ordinary change and every delta round, which reviews only the repair diff. Read-only tools. |
 | `.github/agents/deep-reviewer.agent.md` | The same reviewer under its own name, so it can run at a higher effort: round 1 of a risky change (security or privacy, untrusted input, stored data, a shared contract, CI and deploy). |
 | `.github/copilot-instructions.md` | Shared standing orders: evidence standard, focused tests vs the gate, no `git add -A`, deletion check, faithful reporting, scope and escalation. If you already have this file, bootstrap leaves it alone and writes `.goal-loop/copilot-instructions.goal-loop.md` for you to merge. |
 | `.goal-loop/config.json` | Models per role, gate command, caps, branch prefix, merge policy, labels. |
 | `.goal-loop/gate.mjs` | The gate: runs `gate.command` on a clean committed tree and writes a receipt. No dependencies. |
+| `.goal-loop/screenshots.mjs` | The visual check for a UI change: builds and serves the app (`visual` in the config), takes light, dark, desktop and phone screenshots with the repository's Playwright, and with `--publish` stores them on the `goal-loop/screenshots` branch and prints the Markdown for the PR. |
 | `.goal-loop/GOAL.md` | Your goal. Never overwritten by bootstrap. |
 | `.goal-loop/handoff.md` | The handoff file; the Orchestrator appends an addendum after every batch and at every stop. |
 | `.goal-loop/copilot-forever.config.json` | The keep-alive config for this repository. |
@@ -79,13 +80,16 @@ Preview everything first with `--dry-run`, which writes nothing. `npx copilot-fo
 | `models.orchestrator` / `architect` / `builder` | `claude-sonnet-5.5` (all three) | Written into each agent's `model:` line and passed explicitly on every delegation. |
 | `models.reviewer` / `reviewerFallback` | `gpt-6.1-sol` / `gpt-6-luna` | Must be a different model family from the builder; bootstrap refuses otherwise (`--allow-same-family` overrides, not recommended). |
 | `effort.orchestrator` | `high` | The Orchestrator is the main session: set this level in the chat's model picker (persistent mode); Ralph mode passes it as `--reasoning-effort`. |
-| `effort.architect` / `builder` / `reviewer` / `deepReviewer` | `max` / `high` / `high` / `max` | Reasoning effort per subagent. The bootstrap writes them to Copilot's user settings (`~/.copilot/settings.json`, `subagents.agents.<agent name>.effortLevel`), touching only the kit's own agent names and keeping your file as it was before the first change as `settings.json.bak-copilot-forever`. An agent file kept with an older name (a rerun without `--force`) gets no entry and a warning. `--no-effort` (on `bootstrap.mjs` and `copilot-forever goal-loop`) skips this; `/subagents` changes it by hand. Levels: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, or `inherit` (the parent session's). Max where judgement is the product (the plan, the review of a risky change), High where the spec and the review carry the quality (building, coordinating, everyday review). |
+| `effort.architect` / `builder` / `reviewer` / `deepReviewer` | `high` / `high` / `high` / `max` | Reasoning effort per subagent. The bootstrap writes them to Copilot's user settings (`~/.copilot/settings.json`, `subagents.agents.<agent name>.effortLevel`), touching only the kit's own agent names and keeping your file as it was before the first change as `settings.json.bak-copilot-forever`. An agent file kept with an older name (a rerun without `--force`) gets no entry and a warning. `--no-effort` (on `bootstrap.mjs` and `copilot-forever goal-loop`) skips this; `/subagents` changes it by hand. Levels: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, or `inherit` (the parent session's). Max where judgement is the product (the review of a risky change), High elsewhere. The Architect was Max until a run where it wrote a build prompt for every issue and repair round and took 76% of the agents' time; its plan is reviewed by you at approval, so High is enough. |
 | `agents.namePrefix` | `Goal ` | Prefix for the agents' names: Goal Orchestrator, Goal Architect, Goal Builder, Goal Diff Reviewer, Goal Deep Reviewer. Copilot keys the effort settings by agent name for the whole user, so the prefix keeps them apart from agents of the same name in your other repositories. |
 | `gate.command` | `npm test` | Your repository's full test command. |
 | `gate.timeoutMinutes` | `30` | The gate fails when the command runs longer, and stops the command and everything it started. |
 | `review.firstRoundMinutes` / `deltaRoundMinutes` | `15` / `8` | Time budgets the Orchestrator gives the reviewer for round 1 and for a delta round (which reviews only the repair diff). When the budget runs out, the reviewer reports what it checked and what it did not. |
 | `commands.timeoutMinutes` | `10` | The longest any agent waits on a single command (the gate has its own limit). A command that hangs is stopped and reported as failed. |
 | `tests.focused` | `npm test -- <test file>` | How the Builder runs focused tests; shown in briefs. |
+| `buildPrompts.maxPerRun` / `maxBytes` / `minutes` | `3` / `4096` / `10` | The issue is the Builder's brief. The Orchestrator asks the Architect for a build prompt only on a stated trigger (a Builder hard stop that needs a design decision, an interface later issues depend on that the plan leaves open, or a premise the code contradicts), records the trigger in the handoff, and never for a repair round. At most this many per run; a prompt over `maxBytes`, or any script beside it, is discarded; the Architect stops at about `minutes`. `maxPerRun: 0` allows none. |
+| `visual.buildCommand` / `serveCommand` / `url` | `npm run build` / `npm run preview -- --port 4173 --strictPort` / `http://localhost:4173/` | How `screenshots.mjs` builds and serves the app locally for the visual check (Vite's defaults). Set them for another stack; the Architect says in the plan if they need to change. |
+| `visual.setup` / `timeoutSeconds` | `""` / `180` | A module in the repository whose default export `async (page, { scheme, size })` runs before each screenshot (for example to add sample data), and the limit for the build and for the server to answer (the whole run is stopped at three times this). |
 | `caps.maxIssuesPerPlan` | `12` | At most this many issues filed from one plan. |
 | `caps.maxBatchesPerRun` | `8` | The Orchestrator stops after this many batches and writes a handoff. |
 | `caps.maxBatchSize` | `3` | At most this many tightly coupled issues per batch (3 or less). |
@@ -105,6 +109,17 @@ Preview everything first with `--dry-run`, which writes nothing. `npx copilot-fo
 - **Reviewer on another model family**, on every change, before every commit.
 - **One receipted gate per batch**: `gate.mjs` refuses a dirty tree, binds the result to the commit and tree, fails if the tests change tracked files, and `--verify` fails if anything changed before the push.
 - **Escalation, not guessing**, for destructive data operations, weaker security, breaking public interfaces, spending, credentials, production access or a changed goal.
+
+## The visual check
+
+Tests prove a UI works; they do not show whether it looks finished, and people judge the whole loop by what it builds. So when the goal has a user interface:
+
+- The goal says what the bar is (`GOAL.md`, **Look and feel**), and the Architect's plan names the styling approach, the tokens and the patterns in a **Design** section, which you see at approval. Every UI issue's acceptance criteria name the patterns it must follow.
+- For an issue that changes what the user sees, the Builder and then the Orchestrator run `node .goal-loop/screenshots.mjs --label <issue>`: four full-page screenshots (light and dark, 1280 px and 390 px wide), plus `problems.txt` with any page or console errors.
+- The reviewer looks at them against the Design section in round 1. A missing or broken pattern the plan requires, or something overlapping, cut off or unreadable, is a blocker; taste beyond the plan is a follow-up.
+- The PR shows them: `--publish` stores them as a commit on the `goal-loop/screenshots` branch (built with a separate index, so the working tree and the batch branch are untouched) and prints the Markdown table.
+
+An issue that changes no UI pays nothing for this. The script needs Playwright in the repository and its Chromium (`npx playwright install chromium`).
 
 ## The gate
 

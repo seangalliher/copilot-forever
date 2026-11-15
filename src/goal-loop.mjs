@@ -66,6 +66,14 @@ export function resolveGoalLoopConfig(raw = {}, { allowSameFamily = false } = {}
   if (typeof cfg.gate.command !== 'string' || !cfg.gate.command.trim()) p.push('gate.command must be the repository\'s full test command');
   for (const k of ['firstRoundMinutes', 'deltaRoundMinutes']) if (!Number.isInteger(cfg.review?.[k]) || cfg.review[k] < 1) p.push(`review.${k} must be a positive integer`);
   if (!Number.isInteger(cfg.commands?.timeoutMinutes) || cfg.commands.timeoutMinutes < 1) p.push('commands.timeoutMinutes must be a positive integer');
+  const bp = cfg.buildPrompts;
+  for (const k of ['maxPerRun', 'maxBytes', 'minutes']) if (!Number.isInteger(bp?.[k]) || bp[k] < 0) p.push(`buildPrompts.${k} must be a non-negative integer`);
+  if (bp?.maxBytes > 16384) p.push('buildPrompts.maxBytes must be 16384 or less: a build prompt settles one open point, it does not specify the code');
+  if (bp && (bp.maxBytes < 512 || bp.minutes < 1)) p.push('buildPrompts.maxBytes must be at least 512 and buildPrompts.minutes at least 1 (set maxPerRun to 0 to allow none)');
+  const vis = cfg.visual;
+  for (const k of ['buildCommand', 'serveCommand', 'url', 'setup']) if (typeof vis?.[k] !== 'string') p.push(`visual.${k} must be a string (it can be empty)`);
+  if (vis?.serveCommand && !/^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?\//.test(vis.url ?? '')) p.push('visual.url must be a local http URL (http://localhost:<port>/...) when visual.serveCommand is set');
+  if (!Number.isInteger(vis?.timeoutSeconds) || vis.timeoutSeconds < 10) p.push('visual.timeoutSeconds must be an integer of at least 10');
   for (const [k, v] of Object.entries(cfg.caps)) if (!Number.isInteger(v) || v < 1) p.push(`caps.${k} must be a positive integer`);
   if (cfg.caps.maxBatchSize > 3) p.push('caps.maxBatchSize must be 3 or less');
   if (cfg.caps.maxReviewRounds > 5) p.push('caps.maxReviewRounds must be 5 or less');
@@ -139,6 +147,7 @@ handoff.md
 PLAN.md
 prompts/
 receipts/
+shots/
 STOP
 session-log-status.json
 trim-request.json
@@ -168,6 +177,7 @@ export function plannedFiles(cfg, repo) {
       note: 'merge it into your existing .github/copilot-instructions.md', ownMarker: '# Standing orders' },
     { rel: '.goal-loop/config.json', content: JSON.stringify(cfg, null, 2) + '\n' },
     { rel: '.goal-loop/gate.mjs', content: t('gate.mjs') },
+    { rel: '.goal-loop/screenshots.mjs', content: t('screenshots.mjs') },
     { rel: '.goal-loop/handoff.md', content: t('handoff.md') },
     { rel: '.goal-loop/GOAL.md', content: t('GOAL.md'), keep: true },
     { rel: '.goal-loop/.gitignore', content: GITIGNORE },

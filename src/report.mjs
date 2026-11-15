@@ -129,7 +129,78 @@ function sweep(layers, t0, tEnd, buckets) {
 }
 
 /** The pure analysis: buckets, per-run rows, per-role totals and usage. */
-export function analyze(events) {
+/**
+ * The issue a subagent run worked on, from its task text ("issue #5", "#5", "build-prompt 5");
+ * the first one named. Null for runs about no single issue (intake, filing).
+ */
+export function issueOf(task) {
+  const m = /(?:\bissue\s*#?\s*|#|\bbuild-prompt\s+)(\d{1,6})\b/i.exec(String(task ?? ''));
+  return m ? Number(m[1]) : null;
+}
+
+/** What kind of task a run was, from its text: the goal loop's task names. Null when none is named. */
+export function taskKind(task) {
+  const t = String(task ?? '').toLowerCase();
+  if (/\brepair\b/.test(t)) return 'repair';
+  if (/build-prompt/.test(t)) return 'build-prompt';
+  if (/file-issues/.test(t)) return 'file-issues';
+  if (/\bintake\b/.test(t)) return 'intake';
+  if (/\btriage\b/.test(t)) return 'triage';
+  if (/\bdelta\b/.test(t)) return 'delta review';
+  return null;
+}
+
+const tally = (map, key, r) => {
+  const x = map.get(key) ?? { runs: 0, wallMs: 0, tokens: 0 };
+  x.runs++; x.wallMs += r.wallMs; x.tokens += r.tokens ?? 0;
+  map.set(key, x);
+};
+
+/** Runs, wall time and tokens per issue and role. Runs that name no issue are under issue null. */
+function byIssue(rows) {
+  const issues = new Map();
+  for (const r of rows) {
+    const n = issueOf(r.task);
+    const roles = issues.get(n) ?? new Map();
+    tally(roles, r.role, r);
+    issues.set(n, roles);
+  }
+  return [...issues].sort(([a], [b]) => (a ?? -1) - (b ?? -1))
+    .map(([issue, roles]) => ({ issue, roles: Object.fromEntries(roles) }));
+}
+
+/** Runs, wall time and tokens per role and task kind (intake, build-prompt, repair, ...). */
+function byTask(rows) {
+  const out = new Map();
+  for (const r of rows) {
+    const kinds = out.get(r.role) ?? new Map();
+    tally(kinds, taskKind(r.task) ?? 'other', r);
+    out.set(r.role, kinds);
+  }
+  return [...out].map(([role, kinds]) => ({ role, kinds: Object.fromEntries(kinds) }));
+}
+
+/**
+ * Roles other than the builder whose share of the agents' wall time is above maxRoleSharePct.
+ * The builder writes the code; every other role exists to steer or check it, so when one of them
+ * costs more than this share, the loop is spending its time on the wrong thing (2026-11: the
+ * Architect took 76% of a run's agent time writing build prompts nobody needed).
+ */
+export function roleShareWarnings(roleRows, { maxRoleSharePct = 40, minAgentMs = 0 } = {}) {
+  if (!maxRoleSharePct) return [];
+  const agents = roleRows.filter((x) => x.runs != null);
+  const total = agents.reduce((a, x) => a + x.wallMs, 0);
+  if (!total || total < minAgentMs) return [];
+  return agents
+    .filter((x) => !/builder/i.test(x.name) && (100 * x.wallMs) / total > maxRoleSharePct)
+    .map((x) => ({
+      role: x.name, wallMs: x.wallMs, totalMs: total, pct: Math.round((100 * x.wallMs) / total), limitPct: maxRoleSharePct,
+      message: `${x.name} took ${Math.round((100 * x.wallMs) / total)}% of the agents' time (${fmtMs(x.wallMs)} of ${fmtMs(total)}, ${x.runs} runs, ${fmtTok(x.tokens)} tokens), over the ${maxRoleSharePct}% limit for any role but the builder`,
+    }));
+}
+
+/** @param {any[]} events @param {{ maxRoleSharePct?: number, minAgentMs?: number }} [opts] */
+export function analyze(events, opts = {}) {
   if (!events.length) throw new Refusal('the session log has no events the report can use', 3);
   const t0 = events[0].ts;
   const tEnd = events[events.length - 1].ts;
@@ -289,7 +360,10 @@ export function analyze(events) {
   return {
     sessionId, version, start: new Date(t0).toISOString(), end: new Date(tEnd).toISOString(), spanMs: tEnd - t0,
     buckets, roles: roleRows, runs: rows,
+    byIssue: byIssue(rows), byTask: byTask(rows),
+    warnings: roleShareWarnings(roleRows, opts),
     reviewRuns: rows.filter((r) => /review/i.test(r.role ?? '')).length,
+    reviewMs: rows.filter((r) => /review/i.test(r.role ?? '')).reduce((a, r) => a + r.wallMs, 0),
     waits: waits.length,
     usage: { premiumRequests: premium, aiUnits: nanoAiu == null ? null : nanoAiu / 1e9, modelApiMs: apiMs, outputTokens: outTokens },
   };
@@ -301,7 +375,7 @@ export function fmtMs(ms) {
   const m = Math.round(ms / 60000);
   return m < 60 ? `${m}m` : `${Math.floor(m / 60)}h${String(m % 60).padStart(2, '0')}m`;
 }
-const fmtTok = (n) => (n == null ? '–' : n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${Math.round(n / 1e3)}k` : String(n));
+const fmtTok = (n) => (n == null ? '–' : n >= 999500 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${Math.round(n / 1e3)}k` : String(n));
 const pct = (a, b) => (b ? `${Math.round((100 * a) / b)}%` : '–');
 const cell = (s) => String(s ?? '').replace(/\|/g, '\\|').replace(/\s+/g, ' ');
 const offset = (ms) => {
@@ -362,6 +436,7 @@ export function renderMarkdown(r, { source = [] } = {}) {
   const L = [];
   L.push('# Goal-loop timing report', '');
   L.push(`Session \`${r.sessionId ?? 'unknown'}\`${r.version ? `, Copilot ${r.version}` : ''}: ${r.start} to ${r.end}, **${fmtMs(r.spanMs)}** in all.`, '');
+  for (const w of r.warnings ?? []) L.push(`> **Cost warning:** ${w.message}.`, '');
   L.push('## Where the time went', '');
   L.push('| | Time | Share |', '|---|---:|---:|');
   const row = (label, ms) => L.push(`| ${label} | ${fmtMs(ms)} | ${pct(ms, r.spanMs)} |`);
@@ -381,6 +456,24 @@ export function renderMarkdown(r, { source = [] } = {}) {
   L.push('Wall time sums the role\'s runs, so runs that overlapped (background subagents) count more than once; the table above does not. ' +
     'Model time sums the role\'s model calls; tool time its tool runs, without commands that only sleep (Sleeps). ' +
     'Tokens are each call\'s input (cached or not) plus its output, summed over calls.', '');
+  const roleNames = r.roles.filter((x) => x.runs != null).map((x) => x.name);
+  if (r.byIssue?.some((x) => x.issue != null)) {
+    L.push('## By issue', '');
+    L.push(`| Issue | ${roleNames.map(cell).join(' | ')} |`, `|---|${roleNames.map(() => '---:').join('|')}|`);
+    const c3 = (x) => (x ? `${x.runs}× ${fmtMs(x.wallMs)}, ${fmtTok(x.tokens)}` : '–');
+    for (const x of r.byIssue) L.push(`| ${x.issue == null ? 'no single issue' : `#${x.issue}`} | ${roleNames.map((n) => c3(x.roles[n])).join(' | ')} |`);
+    L.push('', 'Each cell: runs, wall time, tokens. A run counts for the first issue its task names.', '');
+  }
+  const tasks = (r.byTask ?? []).filter((x) => Object.keys(x.kinds).some((k) => k !== 'other'));
+  if (tasks.length) {
+    L.push('## By task', '');
+    for (const x of tasks) {
+      const parts = Object.entries(x.kinds).sort((a, b) => b[1].wallMs - a[1].wallMs)
+        .map(([k, v]) => `${k} ${v.runs}× (${fmtMs(v.wallMs)}, ${fmtTok(v.tokens)})`);
+      L.push(`- ${x.role}: ${parts.join('; ')}`);
+    }
+    L.push('');
+  }
   L.push('## Every subagent run', '');
   L.push('| Start | Agent | Wall | Model | Tools | Tokens | Effort | Task |', '|---|---|---:|---:|---:|---:|---|---|');
   for (const x of r.runs) {
@@ -390,7 +483,7 @@ export function renderMarkdown(r, { source = [] } = {}) {
   L.push('');
   L.push('## Usage', '');
   const u = r.usage;
-  L.push(`- Diff Reviewer runs: ${r.reviewRuns}`);
+  L.push(`- Review runs (every reviewer role): ${r.reviewRuns}, ${fmtMs(r.reviewMs)}`);
   L.push(`- Model API time: ${fmtMs(u.modelApiMs)}; output tokens: ${fmtTok(u.outputTokens)}`);
   if (u.premiumRequests != null) L.push(`- Premium requests: ${u.premiumRequests}`);
   if (u.aiUnits != null) L.push(`- AI units (Copilot's \`totalNanoAiu\` ÷ 10⁹): ${u.aiUnits.toFixed(1)}`);
@@ -405,7 +498,7 @@ export function renderMarkdown(r, { source = [] } = {}) {
     else {
       L.push(`- Commits: ${c.commits}, ${c.files} file changes, +${c.added} −${c.removed} lines`);
       L.push(`- Lines changed per commit (added plus removed): median ${c.medianLines}, largest ${c.largestLines}`);
-      L.push(`- Diff Reviewer runs in the session per commit counted here: ${(r.reviewRuns / c.commits).toFixed(1)}`);
+      L.push(`- Review runs in the session per commit counted here: ${(r.reviewRuns / c.commits).toFixed(1)}`);
     }
     if (!c.error) {
       L.push('', `From \`git log\` in \`${c.repo}\` (changes under that folder only): commits made in the session's span on any local branch or in the reflog, without merges, ` +
@@ -475,7 +568,7 @@ function newestRepoSession(cfg) {
 export async function report(cfg, { session = undefined, json = false, out = undefined } = {}) {
   const files = sessionFiles(cfg, session);
   const { events, unreadable } = await readSessionEvents(files);
-  const r = analyze(events);
+  const r = analyze(events, { maxRoleSharePct: cfg?.budget?.maxRoleSharePct ?? 40 });
   // Lines changed: in the config's repository, or else the session's own workspace folder.
   // A configured folder that is missing is reported as an error; a vanished workspace folder is skipped.
   const ws = cfg?.repoFolder ? null : workspaceCwd(path.dirname(files[files.length - 1]));

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import net from 'node:net';
 import path from 'node:path';
 import { test } from 'node:test';
 import { resolveConfig } from '../src/config.mjs';
@@ -242,7 +243,7 @@ test('effort: written to Copilot settings for the subagents only, keeping other 
     assert.equal(s.logLevel, 'all');
     assert.equal(s.subagents.agents.Builder.effortLevel, 'max', 'an agent the kit does not own is untouched');
     assert.equal(s.subagents.agents['Goal Builder'].effortLevel, 'medium');
-    assert.equal(s.subagents.agents['Goal Architect'].effortLevel, 'max');
+    assert.equal(s.subagents.agents['Goal Architect'].effortLevel, 'high');
     assert.equal(s.subagents.agents['Goal Diff Reviewer'].effortLevel, 'high');
     assert.equal(s.subagents.agents['Goal Deep Reviewer'].effortLevel, 'max');
     assert.ok(!('Goal Orchestrator' in s.subagents.agents), 'the main session is set in the picker, not here');
@@ -284,7 +285,7 @@ test('upgrade: a config from before the name prefix, and agent files kept with t
     await bootstrap({ repo: d, install: false, print: false, log });
     const agents = JSON.parse(fs.readFileSync(settings, 'utf8')).subagents.agents;
     assert.ok(!('Goal Builder' in agents) && !('Builder' in agents), 'no setting for a name the repo does not have');
-    assert.equal(agents['Goal Architect'].effortLevel, 'max');
+    assert.equal(agents['Goal Architect'].effortLevel, 'high');
     assert.ok(log.lines.some((l) => /builder\.agent\.md is named "Builder", not "Goal Builder".*--force/.test(l)), log.lines.join('\n'));
     // Ralph asks for the Orchestrator by the name its file has: the new name after a render,
     // the old one while an older file is kept (a rerun without --force).
@@ -524,4 +525,156 @@ test('npm installs: a global install prints the plain command; a local one warns
     await assert.rejects(install({ configFile: cfgFile, stateDir: d, instanceName: 't' }, global, { dryRun: true, platform: 'aix', bin: path.join(root, 'copilot-forever', 'bin', 'copilot-forever.mjs') }), /unsupported platform aix/);
     assert.doesNotMatch(global.lines.join('\n'), /a project's node_modules/);
   } finally { rm(d); }
+});
+
+// ---- the Architect's budget and the design bar ---------------------------------------------------
+
+test('templates: the issue is the brief; build prompts need a trigger, a size and time budget, and never serve a repair round', () => {
+  const cfg = resolveGoalLoopConfig({});
+  const byName = Object.fromEntries(plannedFiles(cfg, '/tmp/my-app').map((f) => [f.rel, f.content]));
+  const orch = byName['.github/agents/orchestrator.agent.md'];
+  assert.match(orch, /\*\*The issue is the brief\.\*\*/);
+  assert.match(orch, /allowed only on one of these triggers/);
+  assert.match(orch, /repair rounds are never triggers/);
+  assert.match(orch, /\*\*Build prompts\*\* ledger/);
+  assert.match(orch, /At most 3 build prompts per run/);
+  assert.match(orch, /over 4096 bytes, or any file in `\.goal-loop\/prompts\/` that is not `\.md`, and you do not use it/);
+  assert.match(orch, /A repair round never goes through the Architect/);
+  assert.match(orch, /cost_warning/);
+  const arch = byName['.github/agents/architect.agent.md'];
+  assert.match(arch, /If the request names no trigger, or it is for a repair round, do not write one/);
+  assert.match(arch, /Size: under 4096 bytes/);
+  assert.match(arch, /Time: about 10 minutes/);
+  assert.match(arch, /No probes, scripts or code/);
+  assert.doesNotMatch(arch, /verify-first/i, 'the old open-ended build prompt is gone');
+  assert.match(byName['.github/copilot-instructions.md'], /The Architect searches and reads only what an issue touches; it writes no probes or scripts/);
+  assert.match(byName['.goal-loop/handoff.md'], /\*\*Build prompts:\*\*/);
+  assert.equal(cfg.effort.architect, 'high', 'the Architect is no longer at max by default');
+});
+
+test('templates: a design bar in the goal and the plan, and screenshots reviewed against it for UI changes', () => {
+  const cfg = resolveGoalLoopConfig({ github: { branchPrefix: 'loop/' } });
+  const byName = Object.fromEntries(plannedFiles(cfg, '/tmp/my-app').map((f) => [f.rel, f.content]));
+  assert.match(byName['.goal-loop/GOAL.md'], /## Look and feel/);
+  const arch = byName['.github/agents/architect.agent.md'];
+  assert.match(arch, /\*\*Design\*\* \(only when the goal has a user interface/);
+  for (const p of [/tokens/, /opens inline/, /native file input hidden behind a button/, /settings in a menu/, /empty states/, /prefers-reduced-motion/]) assert.match(arch, p);
+  const orch = byName['.github/agents/orchestrator.agent.md'];
+  assert.match(orch, /node \.goal-loop\/screenshots\.mjs --label <issue>/);
+  assert.match(orch, /An issue that changes no UI skips this/);
+  assert.match(orch, /`loop\/screenshots` branch \(never the default branch\)/);
+  for (const r of ['.github/agents/diff-reviewer.agent.md', '.github/agents/deep-reviewer.agent.md']) {
+    assert.match(byName[r], /## Visual check \(round 1 of a change to what the user sees\)/);
+    assert.match(byName[r], /Design\*\* section of `\.goal-loop\/PLAN\.md`/);
+  }
+  assert.match(byName['.github/agents/builder.agent.md'], /look at all four \(light and dark, desktop and phone\)/);
+  assert.ok(byName['.goal-loop/screenshots.mjs'].startsWith('#!/usr/bin/env node'));
+  assert.match(byName['.goal-loop/.gitignore'], /^shots\/$/m, 'screenshots stay out of the project and of the gate');
+});
+
+test('config: build-prompt and visual settings are validated', () => {
+  const d = resolveGoalLoopConfig({});
+  assert.deepEqual(d.buildPrompts, { maxPerRun: 3, maxBytes: 4096, minutes: 10 });
+  assert.equal(d.visual.url, 'http://localhost:4173/');
+  assert.equal(resolveGoalLoopConfig({ buildPrompts: { maxPerRun: 0 } }).buildPrompts.maxPerRun, 0, '0 allows none');
+  assert.throws(() => resolveGoalLoopConfig({ buildPrompts: { maxBytes: 80000 } }), /buildPrompts\.maxBytes must be 16384 or less/);
+  assert.throws(() => resolveGoalLoopConfig({ buildPrompts: { minutes: 0 } }), /buildPrompts\.minutes at least 1/);
+  assert.throws(() => resolveGoalLoopConfig({ visual: { url: 'https://example.com/' } }), /visual\.url must be a local http URL/);
+  assert.equal(resolveGoalLoopConfig({ visual: { serveCommand: '', url: '' } }).visual.serveCommand, '', 'no visual check');
+  assert.throws(() => resolveGoalLoopConfig({ visual: { setup: null } }), /visual\.setup must be a string/);
+  const demo = resolveGoalLoopConfig(JSON.parse(fs.readFileSync(path.join(ROOT, 'demo', 'goal-loop.config.json'), 'utf8')));
+  assert.equal(demo.effort.architect, 'high');
+  assert.equal(demo.visual.setup, 'scripts/visual-setup.mjs');
+  const goal = fs.readFileSync(path.join(ROOT, 'demo', 'GOAL.md'), 'utf8');
+  for (const p of [/## Look and feel/, /native file input is never visible/, /scripts\/visual-setup\.mjs/, /base: '\.\/'/]) assert.match(goal, p);
+});
+
+// screenshots.mjs against a fake Playwright (a module in the repo's node_modules) and a tiny server.
+const SHOTS = path.join(TEMPLATES, 'screenshots.mjs');
+const FAKE_PLAYWRIGHT = [
+  "const fs = require('fs');",
+  "const log = (m) => fs.appendFileSync(process.env.FAKE_PW_LOG, m + '\\n');",
+  'exports.chromium = { launch: async () => ({',
+  "  newContext: async (o) => { log('ctx ' + o.viewport.width + ' ' + o.colorScheme); return {",
+  '    newPage: async () => ({ setDefaultTimeout() {}, on() {}, waitForTimeout: async () => {},',
+  "      goto: async (u) => { const r = await fetch(u); log('goto ' + r.status); },",
+  "      screenshot: async ({ path }) => fs.writeFileSync(path, 'png ' + o.viewport.width + ' ' + o.colorScheme) }),",
+  '    close: async () => {} }; },',
+  "  close: async () => log('closed') }) };",
+].join('\n');
+
+function shotsRepo() {
+  const r = gitRepo();
+  fs.mkdirSync(path.join(r.d, '.goal-loop'), { recursive: true });
+  fs.mkdirSync(path.join(r.d, 'node_modules', 'playwright'), { recursive: true });
+  fs.writeFileSync(path.join(r.d, 'node_modules', 'playwright', 'package.json'), '{"name":"playwright","main":"index.js"}');
+  fs.writeFileSync(path.join(r.d, 'node_modules', 'playwright', 'index.js'), FAKE_PLAYWRIGHT);
+  fs.writeFileSync(path.join(r.d, 'package.json'), '{"name":"app","private":true}');
+  fs.writeFileSync(path.join(r.d, '.gitignore'), 'node_modules/\n.goal-loop/\nbuilt.txt\npw.log\n');
+  // The "server" never exits by itself, so the script must stop it.
+  fs.writeFileSync(path.join(r.d, 'serve.js'), "require('http').createServer((q, s) => s.end('ok')).listen(Number(process.argv[2]), '127.0.0.1');");
+  fs.writeFileSync(path.join(r.d, 'build.js'), "require('fs').writeFileSync('built.txt', '1');");
+  r.g('add', '.gitignore', 'package.json', 'serve.js', 'build.js');
+  r.g('commit', '-q', '-m', 'init');
+  return r;
+}
+
+function freePortLocal() {
+  return new Promise((ok) => {
+    const s = net.createServer();
+    s.listen(0, '127.0.0.1', () => { const p = /** @type {any} */ (s.address()).port; s.close(() => ok(p)); });
+  });
+}
+
+test('screenshots: builds, serves, takes light, dark, desktop and phone shots, and stops the server', async () => {
+  const r = shotsRepo();
+  const port = await freePortLocal();
+  fs.writeFileSync(path.join(r.d, '.goal-loop', 'config.json'), JSON.stringify({ visual: {
+    buildCommand: 'node build.js', serveCommand: `node serve.js ${port}`, url: `http://127.0.0.1:${port}/`, setup: '', timeoutSeconds: 20 } }));
+  const logFile = path.join(r.d, 'pw.log');
+  const res = spawnSync(process.execPath, [SHOTS, '--label', '7'], { cwd: r.d, encoding: 'utf8', env: { ...process.env, FAKE_PW_LOG: logFile }, timeout: 90000 });
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.ok(fs.existsSync(path.join(r.d, 'built.txt')), 'built first');
+  const dir = path.join(r.d, '.goal-loop', 'shots', '7');
+  assert.deepEqual(fs.readdirSync(dir).sort(), ['desktop-dark.png', 'desktop-light.png', 'phone-dark.png', 'phone-light.png', 'problems.txt']);
+  assert.equal(fs.readFileSync(path.join(dir, 'phone-dark.png'), 'utf8'), 'png 390 dark');
+  assert.match(fs.readFileSync(logFile, 'utf8'), /goto 200[\s\S]*closed/);
+  assert.match(res.stdout, /4 screenshots in \.goal-loop\/shots\/7\/ \(no page or console errors\)/);
+  // The server was stopped, with everything it started.
+  await new Promise((ok) => setTimeout(ok, 500));
+  await assert.rejects(fetch(`http://127.0.0.1:${port}/`, { signal: AbortSignal.timeout(2000) }));
+  rm(r.d);
+});
+
+test('screenshots --publish: a commit on the screenshots branch, the tree and branch untouched; a missing Playwright is explained', async () => {
+  const r = shotsRepo();
+  const port = await freePortLocal();
+  fs.writeFileSync(path.join(r.d, '.goal-loop', 'config.json'), JSON.stringify({ github: { branchPrefix: 'goal-loop/' }, visual: {
+    buildCommand: '', serveCommand: `node serve.js ${port}`, url: `http://127.0.0.1:${port}/`, setup: 'missing-setup.mjs', timeoutSeconds: 20 } }));
+  const bare = tmpDir('cf-gl-remote-');
+  execFileSync('git', ['init', '-q', '--bare', bare]);
+  r.g('remote', 'add', 'origin', bare);
+  const head = r.g('rev-parse', 'HEAD').trim();
+  const env = { ...process.env, FAKE_PW_LOG: path.join(r.d, 'pw.log') };
+  let res = spawnSync(process.execPath, [SHOTS, '--label', 'batch-2', '--publish'], { cwd: r.d, encoding: 'utf8', env, timeout: 90000 });
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.match(res.stdout, /no missing-setup\.mjs yet; taking the screenshots without it/);
+  assert.match(res.stdout, /stored on goal-loop\/screenshots at [0-9a-f]{12} and pushed/);
+  assert.match(res.stdout, /\| Phone \(390 px\) \| goal-loop\/screenshots@[0-9a-f]{12}:batch-2\/phone-light\.png/);
+  const tree = () => execFileSync('git', ['--git-dir', bare, 'ls-tree', '-r', '--name-only', 'goal-loop/screenshots'], { encoding: 'utf8' }).trim().split('\n').sort();
+  assert.deepEqual(tree(), ['batch-2/desktop-dark.png', 'batch-2/desktop-light.png', 'batch-2/phone-dark.png', 'batch-2/phone-light.png']);
+  assert.equal(r.g('rev-parse', 'HEAD').trim(), head, 'the batch branch did not move');
+  assert.equal(r.g('status', '--porcelain').trim(), '', 'the working tree and index are untouched');
+  // A second label adds to the same branch.
+  res = spawnSync(process.execPath, [SHOTS, '--label', 'batch-3', '--publish'], { cwd: r.d, encoding: 'utf8', env, timeout: 90000 });
+  assert.equal(res.status, 0, res.stdout + res.stderr);
+  assert.equal(tree().length, 8);
+  fs.rmSync(path.join(r.d, 'node_modules'), { recursive: true, force: true });
+  res = spawnSync(process.execPath, [SHOTS, '--label', 'x'], { cwd: r.d, encoding: 'utf8', env, timeout: 90000 });
+  assert.equal(res.status, 2, res.stdout + res.stderr);
+  assert.match(res.stderr, /Playwright is not installed in this repository/);
+  res = spawnSync(process.execPath, [SHOTS], { cwd: r.d, encoding: 'utf8' });
+  assert.equal(res.status, 2);
+  assert.match(res.stderr, /usage: --label/);
+  rm(r.d); rm(bare);
 });

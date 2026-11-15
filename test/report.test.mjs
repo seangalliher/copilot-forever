@@ -3,9 +3,11 @@ import { execFile, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
-import { analyze, fmtMs, gitChanges, parseShortstat, readSessionEvents, renderMarkdown, sessionFiles, summarizeChanges } from '../src/report.mjs';
+import { resolveConfig } from '../src/config.mjs';
+import { analyze, fmtMs, gitChanges, issueOf, parseShortstat, readSessionEvents, renderMarkdown, sessionFiles, summarizeChanges, taskKind } from '../src/report.mjs';
+import { maybeCostWarning } from '../src/watch.mjs';
 import { Refusal } from '../src/util.mjs';
-import { BIN, rm, tmpDir } from './helpers.mjs';
+import { BIN, logger, rm, tmpDir } from './helpers.mjs';
 
 const T0 = Date.parse('2026-01-01T00:00:00.000Z');
 const MIN = 60000;
@@ -363,7 +365,7 @@ test('report: changes come from the repository: the span, the committer, deleted
     write(log, sample());
     const r = { ...analyze((await readSessionEvents([log])).events), changes: c };
     const md = renderMarkdown(r);
-    assert.match(md, /## Changes\n\n- Commits: 4, 4 file changes, \+14 −0 lines\n- Lines changed per commit \(added plus removed\): median 3\.5, largest 5\n- Diff Reviewer runs in the session per commit counted here: 0\.3/);
+    assert.match(md, /## Changes\n\n- Commits: 4, 4 file changes, \+14 −0 lines\n- Lines changed per commit \(added plus removed\): median 3\.5, largest 5\n- Review runs in the session per commit counted here: 0\.3/);
     assert.match(md, /whose committer is loop@example\.com/);
     assert.match(renderMarkdown({ ...r, changes: { ...c, commits: 0 } }), /No commits by loop@example\.com in this span\./);
     assert.match(renderMarkdown({ ...r, changes: { ...c, committer: null } }), /from any committer/);
@@ -380,5 +382,76 @@ test('report: changes come from the repository: the span, the committer, deleted
     assert.ok(gitChanges(dir, ...span, { ...process.env, PATH: path.join(dir, 'no-such-bin'), Path: path.join(dir, 'no-such-bin') })?.error);
     assert.equal(gitChanges(path.join(dir, '.git'), ...span), null); // inside .git: no work tree
     assert.ok(gitChanges(path.join(dir, 'missing'), ...span)?.error); // a configured folder that is gone
+  } finally { rm(dir); }
+});
+
+// ---- cost: per issue, per task, and the role-share warning -----------------------------------------
+
+test('report: issue and task kind from a run\'s task text', () => {
+  assert.equal(issueOf('Implement GitHub issue #12 of `o/r`'), 12);
+  assert.equal(issueOf('Task: **build-prompt 3** and **build-prompt 4**'), 3);
+  assert.equal(issueOf('Task: **build-prompt for a repair round** of issue #5'), 5);
+  assert.equal(issueOf('ROUND 1 (whole staged diff) for GitHub issue #9'), 9);
+  assert.equal(issueOf('Task: **intake revision**'), null);
+  assert.equal(taskKind('Task: **build-prompt for a repair round** of issue #5'), 'repair');
+  assert.equal(taskKind('TASK: `build-prompt 9` for GitHub issue #9'), 'build-prompt');
+  assert.equal(taskKind('Task: **file-issues**'), 'file-issues');
+  assert.equal(taskKind('Task: **intake revision 2**'), 'intake');
+  assert.equal(taskKind('DELTA round (round 2) for issue #5'), 'delta review');
+  assert.equal(taskKind('Implement GitHub issue #1'), null);
+});
+
+test('report: cost sections and warnings, through the real log reader', async () => {
+  const dir = tmpDir('cf-report-');
+  try {
+    const file = path.join(dir, 'events.jsonl');
+    write(file, sample());
+    const { events } = await readSessionEvents([file]);
+    // Agents: Architect 20, Builder 30, Diff Reviewer 10 of 60 min.
+    assert.deepEqual(analyze(events).warnings, [], 'the Architect at 33% is under the default 40%');
+    const r = analyze(events, { maxRoleSharePct: 30 });
+    assert.deepEqual(r.warnings.map((w) => [w.role, w.pct]), [['Architect', 33]]);
+    assert.match(r.warnings[0].message, /Architect took 33% of the agents' time \(20m of 1h00m, 1 runs, 2\.0M tokens\), over the 30% limit/);
+    assert.deepEqual(analyze(events, { maxRoleSharePct: 10 }).warnings.map((w) => w.role), ['Architect', 'Diff Reviewer'], 'never the builder, however large');
+    assert.deepEqual(analyze(events, { maxRoleSharePct: 30, minAgentMs: 61 * MIN }).warnings, [], 'not before minAgentMs of agent time');
+    assert.deepEqual(analyze(events, { maxRoleSharePct: 0 }).warnings, [], '0 = off');
+    assert.deepEqual(r.byIssue.map((x) => [x.issue, Object.keys(x.roles).sort()]), [[null, ['Architect', 'Diff Reviewer']], [1, ['Builder']]]);
+    assert.deepEqual(r.byTask.find((x) => x.role === 'Architect').kinds.intake, { runs: 1, wallMs: 20 * MIN, tokens: 2_000_000 });
+    const md = renderMarkdown(r);
+    assert.match(md, /> \*\*Cost warning:\*\* Architect took 33%/);
+    assert.match(md, /## By issue[\s\S]*\| #1 \| 1× 30m, 5\.0M \| – \| – \|/);
+    assert.match(md, /## By task[\s\S]*- Architect: intake 1× \(20m, 2\.0M\)/);
+    assert.match(md, /Review runs \(every reviewer role\): 1, 10m/);
+  } finally { rm(dir); }
+});
+
+test('watcher cost check: notifies once per role, puts the warning in the status, and rechecks only when due', async () => {
+  const dir = tmpDir('cf-cost-');
+  try {
+    const cfg = resolveConfig({ repoFolder: path.join(dir, 'repo'), copilotHome: path.join(dir, 'copilot'), stateDir: path.join(dir, 'state'), budget: { maxRoleSharePct: 30, minAgentMinutes: 30, checkEveryMinutes: 30 } }, dir);
+    fs.mkdirSync(path.join(cfg.sessionStateDir, 'S1'), { recursive: true });
+    fs.mkdirSync(cfg.stateDir, { recursive: true });
+    write(path.join(cfg.sessionStateDir, 'S1', 'events.jsonl'), sample());
+    const notes = [];
+    const io = (now) => ({ session: { id: 'S1' }, notify: async (t, b) => { notes.push([t, b]); }, now });
+    const t = Date.now();
+    let r = await maybeCostWarning(cfg, logger(), { ...io(t), dryRun: true });
+    assert.equal(r.state, 'would-notify');
+    assert.equal(notes.length, 0);
+    assert.ok(!fs.existsSync(cfg.costStateFile), 'a dry run writes nothing');
+    r = await maybeCostWarning(cfg, logger(), io(t));
+    assert.equal(r.state, 'notified');
+    assert.match(r.warning, /Architect took 33%/);
+    assert.equal(notes.length, 1);
+    assert.equal(notes[0][0], 'Agent cost warning');
+    r = await maybeCostWarning(cfg, logger(), io(t + 5 * MIN));
+    assert.equal(r.state, 'not-due');
+    assert.match(r.warning, /Architect/, 'the status keeps the warning between checks');
+    r = await maybeCostWarning(cfg, logger(), io(t + 31 * MIN));
+    assert.equal(r.state, 'checked');
+    assert.equal(notes.length, 1, 'once per role');
+    const off = { ...cfg, budget: { ...cfg.budget, maxRoleSharePct: 0 } };
+    assert.deepEqual(await maybeCostWarning(off, logger(), io(t)), { state: 'off', warning: null });
+    assert.throws(() => resolveConfig({ repoFolder: dir, budget: { maxRoleSharePct: 120 } }, dir), /budget\.maxRoleSharePct must be 100 or less/);
   } finally { rm(dir); }
 });

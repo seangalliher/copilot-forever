@@ -47,18 +47,18 @@ sequenceDiagram
 
   O->>GH: gh issue list (queue), pick batch, label in-progress
   loop each issue in the batch
-    opt issue unclear or a design choice is open
-      O->>A: build-prompt (verify-first against the code)
-      A-->>O: .goal-loop/prompts/ISSUE.md
+    opt a stated trigger only (hard stop, open shared interface, wrong premise), at most maxPerRun
+      O->>A: build-prompt (trigger recorded in the handoff)
+      A-->>O: .goal-loop/prompts/ISSUE.md (under maxBytes, no scripts)
     end
-    O->>B: one issue, branch, files in scope, focused test command
+    O->>B: the issue as the brief, branch, files in scope, focused test command
     B-->>O: changes left unstaged + report (files, tests, criteria)
-    O->>O: run the focused tests itself, stage files by name
+    O->>O: run the focused tests itself, screenshots if the UI changed, stage files by name
     loop review round, at most maxReviewRounds
       O->>R: staged diff, what it claims, the consumer that must accept it
       R-->>O: findings + verdict
       alt blocking findings
-        O->>B: fresh delegation with the exact findings
+        O->>B: fresh delegation with the exact blockers (never via the Architect)
         B-->>O: repair
       end
     end
@@ -81,7 +81,7 @@ sequenceDiagram
 | Role | Model (default) | Does | Never |
 |---|---|---|---|
 | **Orchestrator** | `claude-sonnet-5.5` | Runs the loop: plan approval, batching, every delegation, focused-test check, staging, commits, the gate, push, PR, merge (if the policy allows), closure, handoff. | Pushes to the default branch, enables auto-merge, treats an automated "Continue." as plan approval. |
-| **Architect** | `claude-sonnet-5.5` | `intake` (plan), `file-issues` (after approval), `build-prompt` (verify-first), `triage` (failures). | Edits code or tests, closes issues, pushes, merges. |
+| **Architect** | `claude-sonnet-5.5`, effort high | `intake` (plan, with a Design section when there is a UI), `file-issues` (after approval), `build-prompt` (only on a stated trigger, under `buildPrompts.maxBytes`), `triage` (failures). | Edits code or tests, writes scripts or probes, writes a build prompt for a repair round, closes issues, pushes, merges. |
 | **Builder** | `claude-sonnet-5.5` | Implements one issue with focused tests; repairs exactly the findings it is given. | Makes design decisions, adds dependencies, stages, commits, weakens a test. Stops and reports instead of guessing. |
 | **Diff Reviewer** | `gpt-6.1-sol` (fallback `gpt-6-luna`), effort high | Asks "does the next consumer accept this change?": renders what crosses the boundary, probes untested paths, checks that each test would fail without the fix. Sorts each finding as a blocker or a follow-up. Reviews round 1 of an ordinary change and every delta round, which covers only the repair diff. | Edits, stages or commits; approves because tests pass; promotes a follow-up to a blocker. |
 | **Deep Reviewer** | the reviewer's model, effort max | The same reviewer, for round 1 of a risky change: security or privacy, untrusted input, stored data, a shared contract, CI and deploy. | The same. |
@@ -96,7 +96,9 @@ The reviewer must be a different model family from the Builder; bootstrap refuse
 | Before each batch | Checks the caps (`maxBatchesPerRun`, `maxIssuesPerPlan`, `maxDiscoveredIssuesPerRun`). If one is reached: finishes the batch in hand, writes the handoff, stops. |
 | The plan is shown | Waits. Only a human message containing `APPROVE PLAN` counts. |
 | Picking a batch | Takes the first issue whose dependencies are closed, plus up to `maxBatchSize - 1` issues tightly coupled to it (a dependency, or the same files or interface). Never unrelated issues. |
-| An issue is unclear | Asks the Architect for a verify-first build prompt instead of sending the issue straight to the Builder. |
+| Briefing the Builder | The issue is the brief. A build prompt only on a stated trigger (a Builder hard stop that needs a design decision, an interface later issues depend on that the plan leaves open, a premise the code contradicts), recorded in the handoff, at most `buildPrompts.maxPerRun` per run; an oversize prompt or a script beside it is discarded. Never for a repair round. |
+| An issue changes the UI | Takes the screenshots (`screenshots.mjs`: light and dark, desktop and phone), gives them to the reviewer with the plan's Design section, and publishes them in the PR. |
+| The status file has a `cost_warning` | Notes it in the handoff and cuts that role back for the rest of the run (no more build prompts; Diff Reviewer for round 1 unless clearly risky). |
 | The Builder hits a hard stop | Sends it to the Architect for triage; a decision reserved for the human goes to the human. |
 | Round 1 of a change | Sends it to the Deep Reviewer when it touches security or privacy, untrusted input, stored data, a shared contract or CI and deploy; otherwise to the Diff Reviewer. |
 | Review finds a blocker or a repair regression | Fresh Builder delegation with the exact blockers, then a delta review of only the repair diff (`git diff <previous tree> <new tree>`) by the Diff Reviewer (a full review if a shared interface changed). |
