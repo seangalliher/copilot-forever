@@ -204,7 +204,7 @@ ralph/
  */
 export function plannedFiles(cfg, repo) {
   const names = agentNames(cfg);
-  const vars = { ...cfg, labels: cfg.github.labels, names, rigorBase: BASE_TIER[cfg.rigor.profile], safePointSnippet: safePointSnippet() };
+  const vars = { ...cfg, labels: cfg.github.labels, names, rigorBase: BASE_TIER[cfg.rigor.profile], acceptanceMinutes: 2 * cfg.review.firstRoundMinutes, safePointSnippet: safePointSnippet() };
   const t = (p) => fs.readFileSync(path.join(TEMPLATES, p), 'utf8');
   // One reviewer template, two agents: the same model at two effort levels (effort is keyed by agent name).
   const reviewer = (self) => render(t('agents/diff-reviewer.agent.md'), { ...vars, self });

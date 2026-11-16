@@ -110,7 +110,7 @@ The issues appear with the `goal-loop` label and the loop begins. You can quit V
 **What you will see**
 
 - One PR per batch (one to three coupled issues), each with the review rounds, the gate receipt summary and `Closes #…` lines, merged after CI is green.
-- Review blockers fixed before each commit; follow-ups collected in one follow-up issue per batch. An issue with blockers still open after review round 3 is parked with `goal-loop:needs-human` and a comment; the loop continues with other work.
+- Review blockers (anything a user would hit in ordinary use, sorted by reach) fixed before each commit; follow-ups collected in one follow-up issue per batch; one acceptance review of the finished app against the goal at the end of the run. An issue with blockers still open after review round 3 is parked with `goal-loop:needs-human` and a comment; the loop continues with other work.
 - A log trim once the session log passes 25 MiB **and** a compaction has completed: the Orchestrator writes a handoff addendum and stops at a safe point; within about 10 minutes the watcher stops the host, trims, restarts it and sends "Continue."; a notification says *Agent log trimmed and resumed (X -> Y MiB)*. The watcher's log is `~/.copilot-forever/logs/copilot-forever.log`. If no compaction has happened yet, the trim is refused, the agent is told to continue, and it asks again later.
 - At the end, a final addendum in `.goal-loop/handoff.md` with what was built, the PRs, receipts and time taken.
 

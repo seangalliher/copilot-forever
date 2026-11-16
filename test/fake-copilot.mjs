@@ -25,6 +25,8 @@ if (s.behavior !== 'stall') {
   if (phase === 'plan') {
     fs.writeFileSync(path.join(process.cwd(), '.goal-loop', 'PLAN.md'), '# Plan\n\n## 1. Skeleton\n\n## 2. Board\n\n## 3. Themes\n');
   } else if (phase === 'file') {
+    const planFile = path.join(process.cwd(), '.goal-loop', 'PLAN.md');
+    fs.writeFileSync(planFile, `Approved: 2026-11-16 04:13Z\n\n${fs.readFileSync(planFile, 'utf8')}`);
     s.issues = [1, 2, 3].map((n) => ({ number: n, state: 'OPEN', labels: [{ name: 'goal-loop' }], updatedAt: now() }));
   } else if (phase === 'batch') {
     const next = s.issues.find((i) => i.state === 'OPEN' && !i.labels.some((l) => l.name === 'goal-loop:needs-human'));
@@ -33,6 +35,23 @@ if (s.behavior !== 'stall') {
       next.updatedAt = now();
       s.prs = [...(s.prs ?? []), { number: 100 + next.number, state: 'MERGED', updatedAt: now(), headRefName: `goal-loop/batch-${next.number}` }];
     }
+  } else if (phase === 'acceptance') {
+    // The record first, then (unless state.acceptanceCrash) the filing, as the Orchestrator would.
+    const approved = /^Approved: (.+)$/m.exec(fs.readFileSync(path.join(process.cwd(), '.goal-loop', 'PLAN.md'), 'utf8'))?.[1];
+    const handoff = path.join(process.cwd(), '.goal-loop', 'handoff.md');
+    const blockers = s.acceptanceBlockers ?? 0;
+    if (!fs.readFileSync(handoff, 'utf8').includes(`**Acceptance review:** plan approved ${approved};`)) {
+      s.acceptanceReviews = (s.acceptanceReviews ?? 0) + 1;
+      fs.appendFileSync(handoff, `\n- **Acceptance review:** plan approved ${approved}; ${blockers} blockers; 1 follow-ups; on abc1234\n${'  - blocker: x\n'.repeat(blockers)}`);
+    }
+    if (s.acceptanceCrash) { s.acceptanceCrash = false; save(); process.exit(1); }
+    let filed = 'none';
+    if (blockers) {
+      const n = Math.max(...s.issues.map((i) => i.number)) + 1;
+      s.issues.push({ number: n, state: 'OPEN', labels: [{ name: 'goal-loop' }], updatedAt: now() });
+      filed = `issue #${n}`;
+    }
+    fs.appendFileSync(handoff, `- **Acceptance filed:** plan approved ${approved}; ${filed}\n`);
   }
   fs.appendFileSync(path.join(process.cwd(), '.goal-loop', 'handoff.md'), `\n## Addendum ${now()}\n- phase ${phase}\n`);
 }

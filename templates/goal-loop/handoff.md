@@ -19,6 +19,8 @@ Template (copy for each addendum):
 - **Next step:** <the exact next action>
 - **Parked (needs a human):** #<n>: <decision needed, recommendation>
 - **Gate receipts:** .goal-loop/receipts/<label>.json: <pass/fail, commit>
+- **Acceptance review:** plan approved <time>; <n> blockers; <n> follow-ups; on <commit> (then one `  - blocker:` or `  - follow-up:` line per finding), or not yet
+- **Acceptance filed:** plan approved <time>; <issue #<n> | parked | none>, or not yet
 - **Notes:** <anything a fresh session would otherwise rediscover>
 ```
 

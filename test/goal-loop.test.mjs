@@ -202,6 +202,11 @@ test('templates: every placeholder renders and frontmatter carries the configure
   for (const r of [deep, byName['.github/agents/diff-reviewer.agent.md']]) {
     assert.match(r, /about 15 minutes[\s\S]*only the repair diff[\s\S]*about 8 minutes/, 'round budgets rendered');
     assert.match(r, /\*\*Blocker\*\*[\s\S]*\*\*Follow-up\*\*/, 'findings are sorted');
+    assert.match(r, /Sort by \*\*reach\*\*, not by what the issue mentions/, 'findings are sorted by reach');
+    assert.match(r, /is a blocker even if the issue's acceptance criteria do not name it/);
+    assert.match(r, /## Acceptance review \(once, at the end of a run\)[\s\S]*Budget: about 30 minutes\./, 'acceptance review rendered, twice the round-1 budget');
+    assert.match(r, /This replaces the round-1 inputs and checklist/);
+    assert.match(r, /where the code already has a guard or a helper/i);
   }
   assert.match(byName['.github/agents/architect.agent.md'], /model: "arch-z"/);
   const orch = byName['.github/agents/orchestrator.agent.md'];
@@ -211,6 +216,11 @@ test('templates: every placeholder renders and frontmatter carries the configure
   assert.match(orch, /Long-running session: log trims at safe points/, 'safe-point rule embedded');
   assert.match(orch, /\.goal-loop\/trim-request\.json/);
   assert.match(orch, /Only blockers start a repair round/, 'follow-ups do not use up review rounds');
+  assert.match(orch, /Move such a finding to the blockers/, 'the Orchestrator checks the sorting');
+  assert.match(orch, /run the \*\*acceptance review\*\*, once per plan[\s\S]*If the cap is full, file nothing/, 'one acceptance review per run');
+  assert.match(orch, /a budget of about 30 minutes/);
+  assert.match(orch, /Only the review line: the review ran and its findings are in the record; go to step 3, and do not run it again/, 'a resumed session files from the record');
+  assert.match(orch, /come back here when its PR is merged/);
   assert.match(orch, /Deep Reviewer is `Goal Deep Reviewer`/);
   assert.match(orch, /git diff <previous tree> <new tree>/, 'delta rounds get only the repair diff');
   assert.match(orch, /no single command longer than 10 minutes/);
