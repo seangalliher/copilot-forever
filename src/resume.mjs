@@ -10,6 +10,7 @@
 import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
+import { tailEvents } from './logtail.mjs';
 import { notIdleReason } from './session.mjs';
 import { readJson, writeJsonAtomic } from './util.mjs';
 
@@ -26,21 +27,8 @@ export function classifyError(message) {
   return NETWORK_PATTERN.test(m) ? 'network' : 'unknown';
 }
 
-/** Parsed events of the last `maxBytes` of a log (a cut first line is dropped). */
-export function tailEvents(file, maxBytes = 1048576) {
-  const fd = fs.openSync(file, 'r');
-  try {
-    const size = fs.fstatSync(fd).size;
-    const len = Math.min(size, maxBytes);
-    const buf = Buffer.alloc(len);
-    fs.readSync(fd, buf, 0, len, size - len);
-    const lines = buf.toString('utf8').split('\n');
-    if (len < size) lines.shift();
-    return lines.flatMap((l) => { try { return l.trim() ? [JSON.parse(l)] : []; } catch { return []; } });
-  } finally {
-    fs.closeSync(fd);
-  }
-}
+/** The last events of a log, bounded per line (src/logtail.mjs). */
+export { tailEvents };
 
 /**
  * Whether the log alone warrants a resume.

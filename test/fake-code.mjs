@@ -25,6 +25,11 @@ if (args[0] === '--version') {
   console.log('9.9.9-fake\n0000000\nx64');
 } else if (args[0] === 'agent' && args[1] === 'ps') {
   const s = read();
+  // state.writeOnPs { file, text }: write a file while the watcher runs (a trim request, say), once.
+  if (s.writeOnPs) {
+    fs.writeFileSync(s.writeOnPs.file, s.writeOnPs.text);
+    write({ ...s, writeOnPs: null });
+  }
   const hosts = s.hostPid && alive(s.hostPid)
     ? [{ host: { type: 'standalone', pid: s.hostPid, address: `localhost:${s.port}` }, sessions: s.activeSessions ?? [] }]
     : [];

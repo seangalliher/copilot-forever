@@ -9,7 +9,24 @@ All notable changes to this project are documented here. The format follows [Kee
 - **An overdue trim is escalated instead of waiting on the agent forever.** The trim ran only when the agent wrote the request file, so an agent that stopped checking the status file was never trimmed. Seen on a goal-loop orchestrator running on this kit's design: it stopped checking at about 78 MiB, worked through about 20 merges, and its log reached about 650 MiB against a 400 MiB threshold, with no nudge, notification or trim; the operator noticed only because the editor became slow. While `trim_due` stays true with no request, the watcher now sends the session a nudge over AHP after `trim.nudgeAfterMinutes` (default 120), repeated at most every `trim.nudgeEveryMinutes` (default 60; a nudge to a busy chat is retried next run), and notifies you after `trim.notifyAfterMinutes` (default 720). When the trim first became due, and the last nudge and notifications, are kept in `<stateDir>/trim-due-<instanceName>.json`, so restarts do not reset the clock. Every decision is logged, and `--dry-run` prints each one.
 - **Forced trim as a last resort, on by default.** Past `trim.forceAtMiB` (default twice `thresholdMiB`; `0` turns it off) the watcher trims without a request, after checking for itself: the session idle on two checks `idleRecheckSeconds` apart with the log quiet `trim.forceQuietMinutes` (default 20); nothing in the host's process tree starting, exiting or using more than `trim.forceCpuSeconds` of CPU between the checks, and no other Copilot runtime under it; and every requested-trim check (no other runtime with the session open, version, log layout, a successful compaction). It appends a short note to the handoff file (the start of the latest compaction summary and the reason), and its continue says the trim was forced and to re-read the handoff. If any check fails it notifies instead. The process table now records each process's name and CPU time.
 - **Every continue states the trim status.** Each message the watcher sends (after a trim, a refused trim, a pending continue, network and stall resume) ends with the log's size, threshold and `trim_due`, measured when it is sent, so the agent sees it even when it skips the status file.
+- **`watch.firstTurnTimeoutSeconds`** (default 480) and **`watch.slowRunSeconds`** (default 600): see Fixed.
 - **Agent instructions:** the snippet and the goal-loop standing orders now say to read the status file after every merge or closure, and to start no new background or overlapped work while `trim_due` is true, so a safe point actually comes. The snippet explains the nudge and the forced-trim continue.
+
+### Fixed
+
+Three findings from a real trim on 2026-11-30, on a machine running the same design:
+
+- **A late first turn after a restart no longer counts as a failure.** The continue after the trim was sent at 02:29:29Z, and at 02:32:29Z the watcher logged that the agent "did not start working within 180 s". The agent had started at 02:32:42Z, 3 min 13 s after the send, because the session was loading its large trimmed log. Now:
+  - the first try of the first continue after a host restart (a trim's, or a pending one) waits `watch.firstTurnTimeoutSeconds` (default 480);
+  - when any try times out, the watcher checks whether the session log advanced after the send, and if it did, counts the continue as sent and logs the delay;
+  - a later try still finds a turn that did start as a busy chat and sends nothing.
+
+  The scheduled watcher's time limit allows for the longer first try; run `install` again to update an existing schedule.
+- **A slow run no longer holds up a trim.** A run that started just before the agent wrote its request spent more than 12 minutes in the stall and network checks, parsing the last few hundred events of a ~690 MB log (events can be megabytes each). The scheduler skipped every later run ("already running") until that run was stopped by hand. Now:
+  - the log checks (stall and network resume, the idle and stale-host checks, the continue's outcome check) find lines by scanning backwards for newlines, parse only lines up to 64 KiB, and read just the type, id, timestamp and parent of longer ones;
+  - each run reads the trim request first, and again before each slow check, so a request written during a run is trimmed by that run;
+  - a run that takes longer than `watch.slowRunSeconds` (default 600) is logged with its slowest steps.
+- **Helpers never open a window.** Every process the kit starts now goes through one place that always sets `windowsHide`, and a test fails if any `spawn` or `execFile` in `src` does not. Each watcher run logs one line naming the helpers it ran, how often and how long, instead of showing them.
 
 ## [0.2.1] - 2026-11-24
 

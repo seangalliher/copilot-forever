@@ -22,7 +22,8 @@ export const NPX_REFUSAL = 'copilot-forever is running from the npx cache, which
  */
 export function watchTimeLimitMinutes(cfg) {
   const w = cfg.watch;
-  const round = w.continueTries * (w.continueTimeoutSeconds + 35) + (w.continueTries - 1) * w.continueRetrySeconds + w.turnOutcomeSeconds + 15;
+  // The first try of a continue after a restart waits firstTurnTimeoutSeconds; later tries the usual time.
+  const round = Math.max(w.firstTurnTimeoutSeconds, w.continueTimeoutSeconds) + 35 + (w.continueTries - 1) * (w.continueTimeoutSeconds + 35 + w.continueRetrySeconds) + w.turnOutcomeSeconds + 15;
   const s = w.idleRecheckSeconds + w.runtimeExitTimeoutSeconds + cfg.host.startTimeoutSeconds + 120 + w.continueDelaySeconds + 2 * round;
   return Math.max(15, Math.ceil(s / 60) + 5);
 }
