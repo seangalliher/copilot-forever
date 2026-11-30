@@ -9,7 +9,7 @@ import { DEFAULTS, resolveConfig, validate } from '../src/config.mjs';
 import {
   busyProcesses, compactionSummaryHead, forceAtMiB, forcedContinueText, forcedHandoffNote, maybeEscalate, nudgeText, trimStatusLine, withTrimStatus,
 } from '../src/escalate.mjs';
-import { cpuTimeSeconds } from '../src/proc.mjs';
+import { cpuTimeSeconds, executablePath, processTable } from '../src/proc.mjs';
 import { forcedTrim, pendingText } from '../src/watch.mjs';
 import { fixtureEvents, logger, makeSession, rm, SID, tmpDir } from './helpers.mjs';
 
@@ -159,6 +159,14 @@ test('dry run: prints every decision and writes, sends and notifies nothing', as
 });
 
 // ---- the forced trim's process check ---------------------------------------------------------------
+
+test('processes are named after their executable, not a renamed main thread', async () => {
+  assert.equal(executablePath(1, 'MainThread', 'darwin'), 'MainThread', 'macOS: comm is the executable path already');
+  assert.equal(executablePath(2 ** 30, 'MainThread', 'linux'), 'MainThread', 'no /proc entry: comm');
+  // A real snapshot names this test's own node process "node" (on Linux, Node 24's comm is "MainThread").
+  const me = (await processTable()).get(process.pid);
+  assert.match(me.name, /^node(\.exe)?$/i);
+});
 
 test('cpuTimeSeconds reads ps -o time on Linux and macOS', () => {
   assert.equal(cpuTimeSeconds('00:00:01'), 1);
