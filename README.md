@@ -90,9 +90,9 @@ flowchart LR
 
 The session is the `session-state` folder whose `workspace.yaml` names your repo as its `cwd` and whose live `inuse.<pid>.lock` PID runs under the standalone host's process tree. Its AHP URI is taken from `code agent ps --json` while the agent works, kept from the last status file while it is idle, or looked up with the AHP `listSessions` command.
 
-**The agent** (see [agent/snippet.md](agent/snippet.md)) reads the status file at every safe point, meaning nothing it started is still running. When `trim_due` is true, it writes a handoff addendum, writes the request file and stops.
+**The agent** (see [agent/snippet.md](agent/snippet.md)) reads the status file at every safe point, meaning nothing it started is still running, and after every merge or closure. When `trim_due` is true, it starts no new background or overlapped work, writes a handoff addendum, writes the request file and stops. If it stops doing that, the watcher escalates on its own ([Overdue trims](#overdue-trims)).
 
-**A trim run** happens only when the request file exists. In order:
+**A requested trim run** happens when the request file exists. In order:
 
 1. The session must be idle on two checks `idleRecheckSeconds` apart: not listed as active by the host, the log unwritten for `quietSeconds`, and the last turn ended. The host can keep listing a session as running after its turn ended (seen on a real host: a requested trim waited over 2 hours on it). The watcher never overrides the host. Instead, when the listing says running but the log's last turn ended `staleHostMinutes` ago, it notifies you once (not when that turn ended on an `ask_user` question; a question asked in plain text is not detected): open the chat and, if it shows as running with no question or background work pending, press Stop.
 2. Safety checks run before anything is stopped: that no runtime outside this host has the session open, the Copilot version, the log layout, and whether a successful compaction exists to cut at. If any check refuses, nothing is stopped or changed. The request is archived, the agent is told to continue (the message says the trim did not happen), and you are notified.
@@ -104,6 +104,25 @@ The session is the `session-state` folder whose `workspace.yaml` names your repo
 8. It shows a desktop notification: trimmed and resumed, trimmed but not resumed (Copilot sign-in missing), trimmed with the continue pending, continue sent but its turn failed, trimmed but resume needed, or needs attention.
 
 If the trim fails, the host is still restarted with the session intact, and the agent is told to continue.
+
+Every message the watcher sends to the session (the continue after a trim, a refused trim, a pending continue, network and stall resume) ends with the log's status, measured when it is sent: `Session log: 412.3 MiB, trim threshold 400 MiB, trim_due: true.`, plus, while the trim is due, a reminder to start no new background work and to request it at the next safe point. The agent sees it even if it skips the status file.
+
+### Overdue trims
+
+A requested trim depends on the agent remembering one housekeeping step, and agents drop habits over long sessions and many compactions. Seen on a goal-loop orchestrator running on this kit's design: it stopped reading the status file at about 78 MiB, kept working through about 20 merges (each one a safe point) for two and a half days, and its log reached about 650 MiB against a 400 MiB threshold. Nothing escalated, and the operator found out only because the editor became slow. It also overlapped read-only preparation with its foreground waits, so even an agent that checks often seldom has nothing running. So while `trim_due` stays true with no request, the watcher escalates by itself:
+
+1. **Nudge.** After `trim.nudgeAfterMinutes` (default 120) it sends the session one message over AHP: "Trim due (650 MiB, threshold 400 MiB, due for 2 h): at your next safe point, write the handoff addendum … and the request file …, then stop", which also says to start no new background or overlapped work. It repeats at most every `trim.nudgeEveryMinutes` (default 60). A nudge to a busy chat is refused by the send (the watcher never interrupts a turn) and tried again on the next run; it counts only once delivered.
+2. **Notify.** After `trim.notifyAfterMinutes` (default 720, so 12 hours) you get a desktop notification ("Agent log trim overdue"), repeated as often while the trim stays due.
+3. **Forced trim, as a last resort.** When the log passes `trim.forceAtMiB` (default twice `thresholdMiB`, so 800 MiB), the watcher trims without a request, but only after checking for itself what the agent would otherwise vouch for:
+   - the session is idle on two checks `idleRecheckSeconds` apart, as for a requested trim: not listed as active by the host, the last turn ended, and the log quiet for `trim.forceQuietMinutes` (default 20, and at least `quietSeconds`). That is longer than a requested trim waits, so a background agent waiting on a slow model call, or a watchdog sleep, has time to write;
+   - **nothing works under the host**, from the OS process tree (Windows: CIM; macOS and Linux: `ps`), compared between the two checks: no process under the host starts or exits, none uses more than `trim.forceCpuSeconds` (default 2) of CPU, and no other Copilot runtime (a subagent's, or another session's, which a host restart would also stop) runs under it. The host's own processes down to the session's runtime are left out, and so is `conhost.exe`. Long-lived idle processes pass: on a real Windows host every runtime had a `conhost.exe`, MCP servers (`cmd.exe` running `dotnet` or `node`) and idle shells under it at all times, so "no child processes at all" would never be true;
+   - every requested-trim safety check: no other runtime has the session open, a tested Copilot version, a known log layout, and a successful compaction to cut at.
+
+   If every check passes, it trims as a requested trim does (stop the host, archive, trim, restart), appends a short addendum to the handoff file (the start of the latest compaction summary and why the trim was forced), and sends a continue saying the trim was forced, that anything running was stopped with the host, and to re-read the handoff. If any check fails, nothing is stopped: you get a notification with the reason ("forced trim not done", at most once per `notifyAfterMinutes`), the nudges go on, and the next run checks again. Set `trim.forceAtMiB` to `0` to turn forced trims off.
+
+When `trim_due` first became true, and when the last nudge and notifications went out, are kept in `<stateDir>/trim-due-<instanceName>.json`, so a restart does not reset the clock; the record is cleared once the trim is no longer due. A network or stall resume sent in the same run holds the nudge and the forced trim back until the next run. Every decision is logged, and `--dry-run` prints each one without sending, trimming or writing anything (in a dry run the two idle checks follow each other at once).
+
+Forced trims are on by default. The threshold is conservative (twice the trim threshold, far past where the agent was asked and nudged), the checks are stricter than for a requested trim, and a failed check only notifies. Leaving it off risks the failure above: a log that grows without limit until a person notices. What the checks cannot see is work inside the runtime that neither writes the log nor uses a process, such as a background agent waiting longer than `forceQuietMinutes` on one model call; that work is lost, and the forced continue tells the agent to check and restart what was stopped.
 
 ### Network resume
 
@@ -233,6 +252,10 @@ Logs: `~/.copilot-forever/logs/copilot-forever.log` (the kit) and `host-<instanc
 | `host.startVia` | `auto` | `auto` starts the host through the installed service; `direct` always spawns it. |
 | `trim.thresholdMiB` | `400` | `trim_due` becomes true at this log size. |
 | `trim.archiveDir` | `<copilotHome>/session-archive` | Where full logs are archived before a trim. |
+| `trim.nudgeAfterMinutes` / `nudgeEveryMinutes` | `120` / `60` | When an overdue trim's first nudge goes to the agent, and how often it repeats. `nudgeAfterMinutes: 0` turns nudges off. |
+| `trim.notifyAfterMinutes` | `720` | When you are notified that a trim is overdue, and how often again. `0` turns it off. |
+| `trim.forceAtMiB` | `null` (2 × `thresholdMiB`) | Log size at which the watcher trims without a request, once its own checks pass. `0` turns forced trims off. |
+| `trim.forceQuietMinutes` / `forceCpuSeconds` | `20` / `2` | A forced trim needs the log quiet this long, and no process under the host using more CPU than this between the two idle checks. |
 | `watch.intervalMinutes` | `10` | Watcher schedule. |
 | `watch.quietSeconds` / `idleRecheckSeconds` | `120` / `90` | Idle detection. |
 | `watch.staleHostMinutes` | `30` | Notify when the host still lists the session as running although its last turn ended this long ago. `0` turns it off. |
@@ -259,6 +282,7 @@ Logs: `~/.copilot-forever/logs/copilot-forever.log` (the kit) and `host-<instanc
 - **Only safe cut points.** The cut is the latest compaction whose completion has `success: true`. A failed compaction ([#4663](https://github.com/github/copilot-cli/issues/4663)) or one still in progress is never used.
 - **Archive first, atomic replace, verify.** The full log is copied (and size-checked) before the trim. The trimmed log replaces the original by rename. It is then read back and checked, and the archive is restored if the check fails. The trim also refuses if the log changed while it was being read.
 - **Never on a live session.** The trim refuses while any PID named in an `inuse.<pid>.lock` file is alive.
+- **A forced trim checks for itself.** Without a request, the watcher trims only past `trim.forceAtMiB`, after its own idle checks, a process-tree check of everything under the host, and every requested-trim check; otherwise it notifies. See [Overdue trims](#overdue-trims).
 - **One host per session.** The Agents window can open a session through a second host while its own host still runs it (seen on a real machine: another repository's session, run by its own host on localhost:47801, was opened through this kit's host on localhost:47811, and messages meant for this kit's chat went to that copy). Two runtimes then write one log. On every run the watcher looks for sessions held by a live runtime under this host and by another runtime of the same executable; a lock counts only if its process started before the lock was written, so a stale lock whose PID was reused does not. It logs them and notifies once per episode, `doctor` warns about them, and a trim of such a session is refused. The watcher never closes either copy. The notice names the other host where `code agent ps` shows it, and says which copy to close: for this repository's session, the copy in the other host; for another folder's session, the copy in this host (stop any turn in its chat, then `host stop` and `host start` while your own session is idle).
 - **Dry run everywhere.** `--dry-run` works on every command.
 - **One run at a time.** The watcher takes a lock file; overlapping scheduler runs skip.

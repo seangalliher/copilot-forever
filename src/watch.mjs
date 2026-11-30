@@ -10,11 +10,16 @@
 //             If the session is idle on two checks apart, it stops the host, trims the log
 //             (archiving the full log first), restarts the host, sends the continue message over
 //             the Agent Host Protocol and notifies.
+// Overdue:    while trim_due stays true with no request, nudges the agent, then notifies you, and
+//             past trim.forceAtMiB trims without a request once its own checks find the session
+//             idle and nothing working under the host (src/escalate.mjs, forcedTrim below).
+// Every continue the watcher sends ends with the log's size, threshold and trim_due.
 // --dry-run:  every check runs; nothing is written, stopped, trimmed, started or sent.
 import fs from 'node:fs';
 import path from 'node:path';
 import { continueSession, connect, findSessionUri } from './ahp.mjs';
 import { continueMessage } from './config.mjs';
+import { busyProcesses, compactionSummaryHead, forcedContinueText, forcedHandoffNote, logSize, maybeEscalate, withTrimStatus } from './escalate.mjs';
 import { agentPs, activeRepoSessions, findStandaloneHost, readToken, startHost, stopHost } from './host.mjs';
 import { notify } from './notify.mjs';
 import { maybeResume, maybeStallResume } from './resume.mjs';
@@ -159,7 +164,7 @@ async function watchInner(cfg, log, { dryRun, force }) {
     pending = await maybePendingContinue(cfg, log, {
       dryRun,
       listening: () => isListening(cfg.host.port),
-      send: (uri, text) => sendContinue(cfg, log, uri, text),
+      send: (uri, text, sessionDir) => sendContinue(cfg, log, uri, text, { sessionDir }),
       notify: (title, body) => notify(cfg, log, title, body),
     });
   } catch (e) {
@@ -212,13 +217,29 @@ async function watchInner(cfg, log, { dryRun, force }) {
   if (!request) {
     const io = {
       hostInfo, session, ahpSession, dryRun,
-      send: (text) => sendContinue(cfg, log, ahpSession, text),
+      send: (text) => sendContinue(cfg, log, ahpSession, text, { sessionDir: session.dir }),
       notify: (title, body) => notify(cfg, log, title, body),
     };
+    const SENT = ['resumed', 'resume-failed', 'would-resume'];
     const resume = await maybeResume(cfg, log, io);
     // A network resume this run already sent a continue (or is waiting on one); check stalls next run.
-    const stall = ['resumed', 'resume-failed', 'would-resume'].includes(resume.state) ? { state: 'skipped' } : await maybeStallResume(cfg, log, io);
-    return { state: 'status', status: st, resume, stall, stale, shared, pending };
+    const stall = SENT.includes(resume.state) ? { state: 'skipped' } : await maybeStallResume(cfg, log, io);
+    let escalate;
+    try {
+      escalate = await maybeEscalate(cfg, log, {
+        status: st, sizeBytes: session.size, dryRun,
+        sentThisRun: SENT.includes(resume.state) || SENT.includes(stall.state),
+        // One try per run: a nudge to a busy chat is refused, and the next run tries again.
+        send: (text) => (ahpSession ? sendContinue(cfg, log, ahpSession, text, { tries: 1 }) : Promise.resolve({ ok: false, detail: 'no AHP session URI known' })),
+        notify: (title, body) => notify(cfg, log, title, body),
+        forceTrim: (overdue) => forcedTrim(cfg, log, { hosts, hostInfo, hostPid, session, ahpSession, status: st, dryRun, force, pending, overdue }),
+      });
+    } catch (e) {
+      log.warn(`overdue trim check failed: ${e.message}`);
+      escalate = { state: 'error' };
+    }
+    if (escalate.force?.state === 'trimmed') return { ...escalate.force.result, escalate, stale, shared };
+    return { state: 'status', status: st, resume, stall, stale, shared, pending, escalate };
   }
 
   // ---- trim run ------------------------------------------------------------------------------
@@ -242,28 +263,7 @@ async function watchInner(cfg, log, { dryRun, force }) {
   }
 
   // Safety, before anything is stopped: versions, log layout, and a usable cut point.
-  const logFile = path.join(session.dir, 'events.jsonl');
-  const ver = await checkVersions(cfg, { sessionStartEvent: readFirstEvent(logFile) });
-  for (const n of ver.notes) log.info(n);
-  let refusal = null;
-  const other = sharedSessions(cfg, hostPid, await processTable(), hosts).find((x) => x.id === session.id);
-  if (other) {
-    refusal = `the session is also open in another runtime (pid ${other.elsewhere.join(', ')}${other.elsewhereHosts.length ? ` under ${other.elsewhereHosts.join(', ')}` : ''}), which still has its log open; close that copy, then request the trim again`;
-  } else if (ver.problems.length && !force) {
-    refusal = `untested Copilot version: ${ver.problems.join('; ')} (run \`copilot-forever trim <id> --force\` by hand to accept the risk)`;
-  } else {
-    try {
-      const { events } = readEvents(logFile);
-      const problems = checkSchema(events, { sessionId: session.id, knownVersions: cfg.copilot.knownLogVersions });
-      if (problems.length) refusal = `unknown log layout: ${problems.join('; ')}`;
-      else {
-        const { cut, reason } = findCut(events);
-        if (cut === null) refusal = reason;
-      }
-    } catch (e) {
-      refusal = `cannot read the log: ${e.message}`;
-    }
-  }
+  const { refusal } = await trimRefusal(cfg, log, { session, hostPid, hosts, force });
   if (refusal) {
     log.error(`refusing to trim: ${refusal}`);
     if (dryRun) {
@@ -271,7 +271,7 @@ async function watchInner(cfg, log, { dryRun, force }) {
       return { state: 'would-refuse', refusal };
     }
     archiveRequest(cfg, 'refused');
-    const r = ahpSession ? await sendContinue(cfg, log, ahpSession, `${continueMessage(cfg)} Note: the log trim did NOT happen (${refusal}); nothing was changed.`) : { ok: false, detail: 'no AHP session URI known' };
+    const r = ahpSession ? await sendContinue(cfg, log, ahpSession, `${continueMessage(cfg)} Note: the log trim did NOT happen (${refusal}); nothing was changed.`, { sessionDir: session.dir }) : { ok: false, detail: 'no AHP session URI known' };
     await notify(cfg, log, 'copilot-forever: trim refused', `${refusal}. Nothing was stopped or changed. ${r.ok ? 'The agent was told to continue.' : `Send it "continue" yourself (${r.detail}).`}`);
     return { state: 'refused', refusal, resumed: r.ok };
   }
@@ -281,7 +281,123 @@ async function watchInner(cfg, log, { dryRun, force }) {
     log.info(`would stop host ${hostPid}, trim ${session.id}, restart the host, send continue to ${ahpSession ?? '(unknown AHP session)'} and notify`);
     return { state: 'would-trim', status: st };
   }
+  return performTrim(cfg, log, { hostPid, session, ahpSession, pending });
+}
 
+/**
+ * The checks every trim runs before anything is stopped: no other runtime has the session open, a
+ * tested Copilot version (unless force), a known log layout, and a successful compaction to cut at.
+ * The log is parsed whole; only the head of the cut's compaction summary is kept from it.
+ * @param {any} cfg @param {any} log
+ * @param {{ session: any, hostPid: number, hosts: any[], force: boolean, table?: Map<number, any> }} o
+ * @returns {Promise<{ refusal: string | null, summary?: string }>}
+ */
+async function trimRefusal(cfg, log, { session, hostPid, hosts, force, table = undefined }) {
+  const logFile = path.join(session.dir, 'events.jsonl');
+  const ver = await checkVersions(cfg, { sessionStartEvent: readFirstEvent(logFile) });
+  for (const n of ver.notes) log.info(n);
+  const other = sharedSessions(cfg, hostPid, table ?? await processTable(), hosts).find((x) => x.id === session.id);
+  if (other) {
+    return { refusal: `the session is also open in another runtime (pid ${other.elsewhere.join(', ')}${other.elsewhereHosts.length ? ` under ${other.elsewhereHosts.join(', ')}` : ''}), which still has its log open; close that copy, then request the trim again` };
+  }
+  if (ver.problems.length && !force) {
+    return { refusal: `untested Copilot version: ${ver.problems.join('; ')} (run \`copilot-forever trim <id> --force\` by hand to accept the risk)` };
+  }
+  try {
+    const { events } = readEvents(logFile);
+    const problems = checkSchema(events, { sessionId: session.id, knownVersions: cfg.copilot.knownLogVersions });
+    if (problems.length) return { refusal: `unknown log layout: ${problems.join('; ')}` };
+    const { cut, reason } = findCut(events);
+    if (cut === null) return { refusal: reason };
+    return { refusal: null, summary: compactionSummaryHead(events, cut) };
+  } catch (e) {
+    return { refusal: `cannot read the log: ${e.message}` };
+  }
+}
+
+/**
+ * A forced trim: the log passed trim.forceAtMiB and a trim is overdue with no request. The watcher
+ * checks for itself what the agent would otherwise vouch for, and trims only if all of it holds:
+ * the session is idle on two checks watch.idleRecheckSeconds apart (not listed as active, last turn
+ * ended, the log quiet for trim.forceQuietMinutes and at least watch.quietSeconds), no process under
+ * the host starts, exits or uses CPU between the two checks (busyProcesses), and every requested-trim
+ * safety check passes (trimRefusal). Then it trims as a requested trim does, appends a handoff note
+ * to the handoff file, and its continue says the trim was forced. table, ps and wait can be injected
+ * for tests.
+ * @param {any} cfg @param {any} log
+ * @param {{ hosts: any[], hostInfo: any, hostPid: number, session: any, ahpSession: string | null, status: any,
+ *   dryRun?: boolean, force?: boolean, pending?: any, overdue: number,
+ *   table?: () => Promise<Map<number, any>>, ps?: () => Promise<any[]>, wait?: (ms: number) => Promise<unknown> }} c
+ * @returns {Promise<{ state: 'refused', reason: string } | { state: 'would-trim' } | { state: 'trimmed', result: any }>}
+ */
+export async function forcedTrim(cfg, log, c) {
+  const { session, hostPid, dryRun = false } = c;
+  const table = c.table ?? processTable;
+  const ps = c.ps ?? (() => agentPs(cfg));
+  const wait = c.wait ?? sleep;
+  const logFile = path.join(session.dir, 'events.jsonl');
+  const quietNeed = Math.max(cfg.watch.quietSeconds, cfg.trim.forceQuietMinutes * 60);
+  /** @param {string} reason */
+  const refused = (reason) => ({ state: /** @type {'refused'} */ ('refused'), reason });
+  const idle = (info) => {
+    const why = notIdleReason(cfg, info, session);
+    if (why) return why;
+    const age = (Date.now() - fs.statSync(logFile).mtimeMs) / 1000;
+    if (age < quietNeed) return `the log was written ${Math.floor(age / 60)} min ago and a forced trim needs ${Math.ceil(quietNeed / 60)} min of quiet`;
+    return null;
+  };
+  let why = idle(c.hostInfo);
+  if (why) return refused(`the session is not idle (${why})`);
+  const before = await table();
+  const secs = cfg.watch.idleRecheckSeconds;
+  if (dryRun) log.info('forced trim: dry run, so the second idle check follows at once (no CPU use can show up between the two)');
+  else await wait(secs * 1000);
+  let info;
+  try {
+    info = findStandaloneHost(await ps(), cfg.host.port);
+  } catch (e) {
+    return refused(`cannot list the host again (${e.message})`);
+  }
+  if (!info || Number(info.host.pid) !== hostPid) return refused('the host changed during the idle check');
+  why = idle(info);
+  if (why) return refused(`the session is not idle on the second check (${why})`);
+  const after = await table();
+  if (!after.has(session.runtimePid)) return refused('the session runtime exited during the idle check');
+  const busy = busyProcesses(before, after, { hostPid, runtimePid: session.runtimePid, cpuSeconds: cfg.trim.forceCpuSeconds, seconds: dryRun ? 0 : secs });
+  if (busy.length) return refused(`something is working under the host: ${busy.slice(0, 3).join('; ')}${busy.length > 3 ? ` (and ${busy.length - 3} more)` : ''}`);
+  const { refusal, summary } = await trimRefusal(cfg, log, { session, hostPid, hosts: c.hosts, force: !!c.force, table: after });
+  if (refusal) return refused(refusal);
+  const hoursDue = Math.round((c.overdue / 60) * 10) / 10;
+  log.warn(`forced trim of ${session.id}: ${c.status.size_mib} MiB, trim due for ${hoursDue} h with no request; every check passed`);
+  if (dryRun) {
+    trimSession({ ...trimArgs(cfg, session.id), dryRun: true, allowLocked: true, log });
+    log.info(`forced trim: would stop host ${hostPid}, trim ${session.id}, append a handoff note to ${cfg.files.handoff}, restart the host, send the forced-trim continue to ${c.ahpSession ?? '(unknown AHP session)'} and notify`);
+    return { state: 'would-trim' };
+  }
+  const result = await performTrim(cfg, log, { hostPid, session, ahpSession: c.ahpSession, pending: c.pending, forced: { overdue: c.overdue, summary: summary ?? '' } });
+  return { state: 'trimmed', result };
+}
+
+/** Append text to the handoff file (created if missing). */
+function appendHandoff(cfg, log, text) {
+  try {
+    fs.mkdirSync(path.dirname(cfg.files.handoff), { recursive: true });
+    fs.appendFileSync(cfg.files.handoff, text);
+    log.info(`appended the forced-trim note to ${cfg.files.handoff}`);
+  } catch (e) {
+    log.warn(`could not write the forced-trim note to ${cfg.files.handoff}: ${e.message}`);
+  }
+}
+
+/**
+ * Stop the host, trim, start the host, send the continue and notify. A requested trim's request
+ * file is moved to the history; a forced trim (forced: { overdue, summary }) has none, and appends
+ * its handoff note instead.
+ * @param {any} cfg @param {any} log
+ * @param {{ hostPid: number, session: any, ahpSession: string | null, pending: any, forced?: { overdue: number, summary: string } | null }} o
+ */
+async function performTrim(cfg, log, { hostPid, session, ahpSession, pending, forced = null }) {
+  const what = forced ? 'Agent log force-trimmed' : 'Agent log trimmed';
   await stopHost(cfg, hostPid, log, { runtimePid: session.runtimePid });
 
   let trim = null;
@@ -302,10 +418,11 @@ async function watchInner(cfg, log, { dryRun, force }) {
   }
   if (!up) up = await isListening(cfg.host.port);
 
-  archiveRequest(cfg, trim ? '' : 'failed');
+  if (!forced) archiveRequest(cfg, trim ? '' : 'failed');
   if (trim) {
     // Rewrite at once so the resumed agent never reads a stale trim_due = true.
     writeJsonAtomic(cfg.files.status, statusObject(cfg, session, ahpSession, trim.after));
+    if (forced) appendHandoff(cfg, log, forcedHandoffNote(cfg, { at: nowIso(), sizeBytes: trim.before, overdueMinutes: forced.overdue, summary: forced.summary }));
   }
 
   let resumed = false;
@@ -314,9 +431,11 @@ async function watchInner(cfg, log, { dryRun, force }) {
   let turn = null;
   if (up && ahpSession) {
     await sleep(cfg.watch.continueDelaySeconds * 1000);
-    const text = trim ? continueMessage(cfg) : `${continueMessage(cfg)} Note: the log trim failed (${trimError}); the full log is intact.`;
+    const text = forced
+      ? (trim ? forcedContinueText(cfg, forced.overdue) : `Continue. The watcher stopped the session for a forced log trim, but the trim failed (${trimError}); the full log is intact. Anything that was running was stopped with the host: check git state and any work you had started, then resume.`)
+      : (trim ? continueMessage(cfg) : `${continueMessage(cfg)} Note: the log trim failed (${trimError}); the full log is intact.`);
     const sentAt = Date.now();
-    const r = await sendContinue(cfg, log, ahpSession, text);
+    const r = await sendContinue(cfg, log, ahpSession, text, { sessionDir: session.dir });
     resumed = r.ok;
     lastDetail = r.detail;
     // Accepted is not working: the restarted host may have no Copilot sign-in yet.
@@ -333,23 +452,23 @@ async function watchInner(cfg, log, { dryRun, force }) {
   // A continue still owed after a successful trim: later runs retry it (maybePendingContinue).
   const authFail = turn?.outcome === 'auth';
   const owed = trim && !resumed && ahpSession
-    ? recordPendingContinue(cfg, log, { ahpSession, sessionDir: session.dir, trimmedAt: nowIso(), reason: authFail ? 'auth' : 'not delivered' })
+    ? recordPendingContinue(cfg, log, { ahpSession, sessionDir: session.dir, trimmedAt: nowIso(), reason: authFail ? 'auth' : 'not delivered', forced: !!forced })
     : null;
   const retry = `It will be retried on the next ${cfg.watch.pendingContinueMaxTries} watcher runs; to resume now, open the session and send: continue from the latest handoff addendum.`;
   if (trim && up && resumed && turn?.outcome === 'error') {
-    await notify(cfg, log, `Agent log trimmed (${sizes}): continue sent, but its turn failed`, `The host accepted the continue, but the turn ended with an error: ${turn.detail}. A network error is resumed automatically; otherwise open the session and send: continue from the latest handoff addendum.`);
+    await notify(cfg, log, `${what} (${sizes}): continue sent, but its turn failed`, `The host accepted the continue, but the turn ended with an error: ${turn.detail}. A network error is resumed automatically; otherwise open the session and send: continue from the latest handoff addendum.`);
   } else if (trim && up && resumed) {
-    await notify(cfg, log, `Agent log trimmed and resumed (${sizes})`, 'No action needed. The agent is working again.');
+    await notify(cfg, log, `${what} and resumed (${sizes})`, 'No action needed. The agent is working again.');
   } else if (owed && authFail) {
-    await notify(cfg, log, `Agent log trimmed (${sizes}) but not resumed: Copilot sign-in missing`, authAdvice(cfg));
+    await notify(cfg, log, `${what} (${sizes}) but not resumed: Copilot sign-in missing`, authAdvice(cfg));
   } else if (owed) {
-    await notify(cfg, log, `Agent log trimmed (${sizes}): continue pending`, `The automatic continue did not go through (${up ? lastDetail : 'the host is not listening'}). ${retry}`);
+    await notify(cfg, log, `${what} (${sizes}): continue pending`, `The automatic continue did not go through (${up ? lastDetail : 'the host is not listening'}). ${retry}`);
   } else if (trim && up) {
-    await notify(cfg, log, `Agent log trimmed (${sizes}): resume needed`, `The automatic continue failed (${lastDetail}). Open the session and send: continue from the latest handoff addendum.`);
+    await notify(cfg, log, `${what} (${sizes}): resume needed`, `The automatic continue failed (${lastDetail}). Open the session and send: continue from the latest handoff addendum.`);
   } else {
-    await notify(cfg, log, 'Agent log trim needs attention', `Trim ok: ${!!trim}${trimError ? ` (${trimError})` : ''}. Host listening: ${up}. Resumed: ${resumed}. See ${cfg.logFile}. The session is intact either way.`);
+    await notify(cfg, log, forced ? 'Agent log forced trim needs attention' : 'Agent log trim needs attention', `Trim ok: ${!!trim}${trimError ? ` (${trimError})` : ''}. Host listening: ${up}. Resumed: ${resumed}. See ${cfg.logFile}. The session is intact either way.`);
   }
-  return { state: 'trimmed', trim, trimError, up, resumed, pending, owed: !!owed, turn: turn?.outcome ?? null };
+  return { state: 'trimmed', forced: !!forced, trim, trimError, up, resumed, pending, owed: !!owed, turn: turn?.outcome ?? null };
 }
 
 // ---- did the continue start work? -------------------------------------------------------------
@@ -469,16 +588,17 @@ const logMtime = (sessionDir) => {
 };
 
 /** Record that the trim's continue is still owed. The log's mtime, taken now, tells later runs whether anyone resumed the session since. */
-export function recordPendingContinue(cfg, log, { ahpSession, sessionDir, trimmedAt, reason = 'not delivered' }) {
-  const p = { ahp_session: ahpSession, session_dir: sessionDir, trimmed_at: trimmedAt, reason, log_mtime_ms: logMtime(sessionDir), tries: 0, gave_up: false };
+export function recordPendingContinue(cfg, log, { ahpSession, sessionDir, trimmedAt, reason = 'not delivered', forced = false }) {
+  const p = { ahp_session: ahpSession, session_dir: sessionDir, trimmed_at: trimmedAt, reason, forced, log_mtime_ms: logMtime(sessionDir), tries: 0, gave_up: false };
   writeJsonAtomic(cfg.pendingContinueFile, p);
   const why = reason === 'auth' ? 'failed because the host has no Copilot sign-in' : 'was not delivered';
   log.warn(`the continue after the trim ${why}; recorded it in ${cfg.pendingContinueFile} for the next runs`);
   return p;
 }
 
-export function pendingText(cfg, trimmedAt) {
+export function pendingText(cfg, trimmedAt, forced = false) {
   const rel = path.relative(cfg.repoFolder, cfg.files.handoff).replace(/\\/g, '/');
+  if (forced) return `Continue. The watcher force-trimmed your session log at ${trimmedAt} (no trim request; it checked first that the session was idle), and the automatic continue only went through now. Anything that was running was stopped with the host. Re-read ${rel}: its last addendum is the watcher's note on the forced trim, and yours is above it. Check git state and any work that was running before you act.`;
   return `Continue. Your session log was trimmed at ${trimmedAt} after you stopped for a log trim, and the automatic continue only went through now. Resume from the latest addendum in ${rel}, and check git state and any work that was running before you act.`;
 }
 
@@ -488,7 +608,7 @@ export function pendingText(cfg, trimmedAt) {
  * fail for a missing Copilot sign-in; after watch.pendingContinueMaxTries tries
  * (watch.pendingContinueAuthMaxTries when the reason is a missing sign-in), notifies once and
  * stops trying.
- * @param {{ dryRun?: boolean, listening: () => Promise<boolean>, send: (uri: string, text: string) => Promise<{ ok: boolean, detail: string }>, notify: (title: string, body: string) => Promise<any>, outcome?: (sessionDir: string, sinceMs: number) => Promise<{ outcome: string, detail: string }> }} io
+ * @param {{ dryRun?: boolean, listening: () => Promise<boolean>, send: (uri: string, text: string, sessionDir: string) => Promise<{ ok: boolean, detail: string }>, notify: (title: string, body: string) => Promise<any>, outcome?: (sessionDir: string, sinceMs: number) => Promise<{ outcome: string, detail: string }> }} io
  */
 export async function maybePendingContinue(cfg, log, io) {
   const { dryRun = false, listening, send, notify: tell } = io;
@@ -532,7 +652,7 @@ export async function maybePendingContinue(cfg, log, io) {
   }
   writeJsonAtomic(file, { ...p, tries: tries + 1, last_try: nowIso() });
   const sentAt = Date.now();
-  const r = await send(p.ahp_session, pendingText(cfg, p.trimmed_at));
+  const r = await send(p.ahp_session, pendingText(cfg, p.trimmed_at, p.forced === true), p.session_dir);
   log.info(`pending continue try ${tries + 1}: ${r.ok ? 'ok' : 'failed'}: ${r.detail}`);
   if (!r.ok) {
     // A failed attempt can still load the session and write to its log; that is not a hand resume.
@@ -558,10 +678,16 @@ function archiveRequest(cfg, tag) {
   try { fs.renameSync(cfg.files.request, path.join(cfg.files.history, name)); } catch { /* already gone */ }
 }
 
-/** Send the continue message, with retries. */
-async function sendContinue(cfg, log, ahpSession, text) {
+/**
+ * Send a message to the session, with retries. With sessionDir, the log's trim status (size,
+ * threshold, trim_due, measured now) is appended, so the agent sees it even if it skips the status file.
+ * @param {any} cfg @param {any} log @param {string} ahpSession @param {string} text
+ * @param {{ sessionDir?: string, tries?: number }} [o]
+ */
+async function sendContinue(cfg, log, ahpSession, text, { sessionDir = undefined, tries = cfg.watch.continueTries } = {}) {
+  if (sessionDir) text = withTrimStatus(cfg, text, logSize(sessionDir));
   let r = { ok: false, detail: '' };
-  for (let t = 1; t <= cfg.watch.continueTries; t++) {
+  for (let t = 1; t <= tries; t++) {
     try {
       r = await continueSession({
         port: cfg.host.port, token: readToken(cfg), sessionUri: ahpSession, text, log,
@@ -573,7 +699,7 @@ async function sendContinue(cfg, log, ahpSession, text) {
     }
     log.info(`continue try ${t}: ${r.ok ? 'ok' : 'failed'}: ${r.detail}`);
     if (r.ok) break;
-    if (t < cfg.watch.continueTries) await sleep(cfg.watch.continueRetrySeconds * 1000);
+    if (t < tries) await sleep(cfg.watch.continueRetrySeconds * 1000);
   }
   return r;
 }

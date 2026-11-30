@@ -5,7 +5,8 @@
 //   agent host --port P --connection-token-file F ...
 //                             runs a fake AHP server on P, starts a fake copilot-runtime child that
 //                             holds the session lock, prints a banner containing the token, and
-//                             records its environment and received turns in the state folder.
+//                             records its environment and received turns in the state folder;
+//                             while the state has work: true, a busy child runs under it.
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -49,7 +50,22 @@ if (args[0] === '--version') {
   fs.writeFileSync(path.join(dir, `host-env-${process.pid}.json`), JSON.stringify(Object.keys(process.env)));
   write({ ...read(), hostPid: process.pid, runtimePid: rt.pid, starts: (s.starts ?? 0) + 1 });
   console.log(`Agent host listening on http://localhost:${server.port}/?tkn=${token}`);
-  process.on('SIGTERM', () => { rt.kill(); process.exit(0); });
+  // state.work: a busy child under the host (a test run, say), started and stopped on request.
+  let work = null;
+  setInterval(() => {
+    try {
+      const want = read().work;
+      if (want && !work) {
+        work = spawn(process.execPath, ['-e', 'for (;;) {}'], { stdio: 'ignore' });
+        write({ ...read(), workPid: work.pid });
+      } else if (!want && work) {
+        work.kill();
+        work = null;
+        write({ ...read(), workPid: null });
+      }
+    } catch { /* the test is writing the state file; next tick */ }
+  }, 200);
+  process.on('SIGTERM', () => { rt.kill(); work?.kill(); process.exit(0); });
 } else {
   console.error(`fake-code: unsupported ${args.join(' ')}`);
   process.exit(2);

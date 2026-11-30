@@ -4,6 +4,13 @@ All notable changes to this project are documented here. The format follows [Kee
 
 ## [Unreleased]
 
+### Added
+
+- **An overdue trim is escalated instead of waiting on the agent forever.** The trim ran only when the agent wrote the request file, so an agent that stopped checking the status file was never trimmed. Seen on a goal-loop orchestrator running on this kit's design: it stopped checking at about 78 MiB, worked through about 20 merges, and its log reached about 650 MiB against a 400 MiB threshold, with no nudge, notification or trim; the operator noticed only because the editor became slow. While `trim_due` stays true with no request, the watcher now sends the session a nudge over AHP after `trim.nudgeAfterMinutes` (default 120), repeated at most every `trim.nudgeEveryMinutes` (default 60; a nudge to a busy chat is retried next run), and notifies you after `trim.notifyAfterMinutes` (default 720). When the trim first became due, and the last nudge and notifications, are kept in `<stateDir>/trim-due-<instanceName>.json`, so restarts do not reset the clock. Every decision is logged, and `--dry-run` prints each one.
+- **Forced trim as a last resort, on by default.** Past `trim.forceAtMiB` (default twice `thresholdMiB`; `0` turns it off) the watcher trims without a request, after checking for itself: the session idle on two checks `idleRecheckSeconds` apart with the log quiet `trim.forceQuietMinutes` (default 20); nothing in the host's process tree starting, exiting or using more than `trim.forceCpuSeconds` of CPU between the checks, and no other Copilot runtime under it; and every requested-trim check (no other runtime with the session open, version, log layout, a successful compaction). It appends a short note to the handoff file (the start of the latest compaction summary and the reason), and its continue says the trim was forced and to re-read the handoff. If any check fails it notifies instead. The process table now records each process's name and CPU time.
+- **Every continue states the trim status.** Each message the watcher sends (after a trim, a refused trim, a pending continue, network and stall resume) ends with the log's size, threshold and `trim_due`, measured when it is sent, so the agent sees it even when it skips the status file.
+- **Agent instructions:** the snippet and the goal-loop standing orders now say to read the status file after every merge or closure, and to start no new background or overlapped work while `trim_due` is true, so a safe point actually comes. The snippet explains the nudge and the forced-trim continue.
+
 ## [0.2.1] - 2026-11-24
 
 ### Fixed

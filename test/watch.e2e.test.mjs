@@ -1,6 +1,7 @@
 // End-to-end: the CLI against a fake setup (fake `code` CLI, fake host process tree, fake AHP
-// server, synthetic session log). Covers host start, watcher dry-run, a status run and a full
-// trim cycle: stop host, trim, restart host, continue over AHP.
+// server, synthetic session log). Covers host start, watcher dry-run, a status run, a full
+// trim cycle (stop host, trim, restart host, continue over AHP), and an overdue trim's nudge and
+// forced trim.
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
@@ -139,6 +140,7 @@ test('watch refuses while the session is busy, then trims at the safe point and 
   const turns = fs.readFileSync(path.join(root, 'received.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
   assert.equal(turns.length, 1);
   assert.match(turns[0].message.text, /^Continue\. .*logs\/agent-handoff\.md/);
+  assert.match(turns[0].message.text, / Session log: [\d.]+ MiB, trim threshold 0\.001 MiB, trim_due: (true|false)\./, 'the continue carries the trim status');
   assert.equal(turns[0].message.agent.uri, 'file:///repo/.github/agents/orchestrator.agent.md', 'agent reused from the last user message');
 
   const log = fs.readFileSync(path.join(root, 'state', 'logs', 'copilot-forever.log'), 'utf8');
@@ -220,6 +222,7 @@ test('a continue that fails after a trim is recorded, and a later run with no se
   const turns = fs.readFileSync(path.join(root, 'received.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
   assert.ok(turns.length > sentBefore);
   assert.match(turns.at(-1).message.text, /^Continue\. Your session log was trimmed at .*only went through now/);
+  assert.match(turns.at(-1).message.text, / Session log: [\d.]+ MiB, trim threshold 0\.001 MiB, trim_due: (true|false)\./, 'the pending continue carries the trim status');
 });
 
 test('a continue the host accepts but whose turn fails for a missing sign-in is still owed, and retried until it starts work', async () => {
@@ -263,6 +266,148 @@ test('a continue the host accepts but whose turn fails for a missing sign-in is 
   assert.match(r.out, /notify: Agent resumed after its log trim/);
   assert.ok(!fs.existsSync(pendingFile));
   fs.writeFileSync(stateFile, JSON.stringify({ ...state(), turnEvents: null }));
+});
+
+// ---- an overdue trim: nudge, dry run, forced trim ----------------------------------------------
+
+/** Run `fn` with the config patched (trim, watch and resume keys merged), then restore it. */
+async function withConfig(patch, fn) {
+  const saved = fs.readFileSync(cfgFile, 'utf8');
+  const c = JSON.parse(saved);
+  fs.writeFileSync(cfgFile, JSON.stringify({ ...c, trim: { ...c.trim, ...patch.trim }, watch: { ...c.watch, ...patch.watch }, resume: { ...c.resume, ...patch.resume } }, null, 2));
+  try { return await fn(); } finally { fs.writeFileSync(cfgFile, saved); }
+}
+const dueFile = () => path.join(root, 'state', 'trim-due-copilot-forever.json');
+const writeDue = (hoursAgo, extra = {}) => fs.writeFileSync(dueFile(), JSON.stringify({
+  session_id: SID, due_since: new Date(Date.now() - hoursAgo * 3600000).toISOString(), nudges: 0, last_nudge: null, notified_at: null, force_notified_at: null, ...extra,
+}));
+const received = () => fs.readFileSync(path.join(root, 'received.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+const until = async (fn, ms = 10000) => { const end = Date.now() + ms; while (!fn() && Date.now() < end) await new Promise((r) => setTimeout(r, 100)); return fn(); };
+
+test('an overdue trim: the watcher nudges the agent over AHP once per interval and notifies you', async () => {
+  await withConfig({ trim: { forceAtMiB: 0, nudgeAfterMinutes: 120, nudgeEveryMinutes: 60, notifyAfterMinutes: 720 } }, async () => {
+    writeDue(13);
+    ageLog();
+    const sentBefore = received().length;
+    let r = await cli('watch');
+    assert.equal(r.code, 0, r.out);
+    assert.match(r.out, /trim due for 780 min/);
+    assert.match(r.out, /nudge 1: sent: agent is working/);
+    assert.match(r.out, /notify: Agent log trim overdue \([\d.]+ MiB\) — .*due for 13 h\. The agent was nudged 1 time and has not requested it\. Forced trims are off/);
+    const turns = received();
+    assert.equal(turns.length, sentBefore + 1);
+    assert.match(turns.at(-1).message.text, /^Trim due \([\d.]+ MiB, threshold 0\.001 MiB, due for 13 h\): at your next safe point, write the handoff addendum to logs\/agent-handoff\.md and the request file logs\/trim-request\.json, then stop/);
+    const due = JSON.parse(fs.readFileSync(dueFile(), 'utf8'));
+    assert.equal(due.nudges, 1);
+    assert.ok(due.notified_at);
+
+    r = await cli('watch');
+    assert.equal(r.code, 0, r.out);
+    assert.doesNotMatch(r.out, /nudge 2|notify: Agent log trim overdue/, 'once per interval');
+    assert.equal(received().length, sentBefore + 1);
+  });
+});
+
+test('a network resume continue carries the trim status too', async () => {
+  // The model API's reachability probe goes to the fake host's own port, which is listening.
+  await withConfig({ trim: { forceAtMiB: 0, nudgeAfterMinutes: 0, notifyAfterMinutes: 0 }, resume: { apiHost: '127.0.0.1', apiPort: port, quietMinutes: 15 } }, async () => {
+    const at = new Date(Date.now() - 20 * 60000).toISOString();
+    fs.appendFileSync(eventsFile, JSON.stringify({ type: 'session.error', data: { errorType: 'error', message: 'getaddrinfo ENOTFOUND api.githubcopilot.com' }, id: 'net-err-1', timestamp: at, parentId: null }) + '\n');
+    const old = Date.now() / 1000 - 20 * 60;
+    fs.utimesSync(eventsFile, old, old);
+    const sentBefore = received().length;
+    const r = await cli('watch');
+    assert.equal(r.code, 0, r.out);
+    assert.match(r.out, /network resume try 1: ok/);
+    assert.equal(received().length, sentBefore + 1);
+    const text = received().at(-1).message.text;
+    assert.match(text, /^Continue\. Your last turn failed on a network error at /);
+    assert.match(text, / Session log: [\d.]+ MiB, trim threshold 0\.001 MiB, trim_due: true\. Start no new background work/);
+  });
+});
+
+test('watch --dry-run prints the forced-trim decisions and changes nothing', async () => {
+  await withConfig({ trim: { forceAtMiB: 0.001, forceQuietMinutes: 0 } }, async () => {
+    // A clean log again: the tests above appended their fake turns' lines twice (repeated ids).
+    fs.writeFileSync(eventsFile, fs.readFileSync(path.join(path.dirname(BIN), '..', 'test', 'fixtures', 'basic.jsonl'), 'utf8'));
+    writeDue(30);
+    ageLog();
+    const dueBefore = fs.readFileSync(dueFile(), 'utf8');
+    const logBefore = fs.readFileSync(eventsFile, 'utf8');
+    const sentBefore = received().length;
+    const hostPid = state().hostPid;
+    const r = await cli('watch', '--dry-run');
+    assert.equal(r.code, 0, r.out);
+    assert.match(r.out, /\[dry-run\] trim due for 1800 min/);
+    assert.match(r.out, /\[dry-run\] forced trim: dry run, so the second idle check follows at once/);
+    assert.match(r.out, /\[dry-run\] WARN: forced trim of 00000000-0000-4000-8000-000000000001: [\d.]+ MiB, trim due for 30 h with no request; every check passed/);
+    assert.match(r.out, /\[dry-run\] forced trim: would stop host \d+, trim .*, append a handoff note to .*agent-handoff\.md, restart the host, send the forced-trim continue/);
+    assert.equal(fs.readFileSync(dueFile(), 'utf8'), dueBefore);
+    assert.equal(fs.readFileSync(eventsFile, 'utf8'), logBefore);
+    assert.equal(received().length, sentBefore);
+    assert.equal(state().hostPid, hostPid);
+    assert.ok(pidAlive(hostPid));
+  });
+});
+
+const forcedCfg = { trim: { forceAtMiB: 0.001, forceQuietMinutes: 0, forceCpuSeconds: 0.3, nudgeAfterMinutes: 0, notifyAfterMinutes: 0 }, watch: { idleRecheckSeconds: 2 } };
+
+test('a forced trim refuses while a process under the host works, and notifies instead', async () => {
+  await withConfig(forcedCfg, async () => {
+    writeDue(30);
+    fs.writeFileSync(stateFile, JSON.stringify({ ...state(), work: true }));
+    assert.ok(await until(() => { try { return pidAlive(state().workPid); } catch { return false; } }), 'the fake host started its busy child');
+    ageLog();
+    const logBefore = fs.readFileSync(eventsFile, 'utf8');
+    const hostPid = state().hostPid;
+    const r = await cli('watch');
+    assert.equal(r.code, 0, r.out);
+    assert.match(r.out, /forced trim: not trimming \(something is working under the host: node(\.exe)? \(pid \d+\) used [\d.]+ s of CPU in 2 s/);
+    assert.match(r.out, /notify: Agent log at [\d.]+ MiB: forced trim not done/);
+    assert.doesNotMatch(r.out, /stopping host/);
+    assert.equal(state().hostPid, hostPid);
+    assert.ok(pidAlive(hostPid));
+    assert.equal(fs.readFileSync(eventsFile, 'utf8'), logBefore);
+  });
+  const workPid = state().workPid;
+  fs.writeFileSync(stateFile, JSON.stringify({ ...state(), work: false }));
+  assert.ok(await until(() => !pidAlive(workPid)), 'the busy child stopped');
+});
+
+test('a forced trim with every check passing writes its handoff note, trims, restarts the host and says so in its continue', async () => {
+  await withConfig(forcedCfg, async () => {
+    writeDue(30);
+    ageLog();
+    const handoff = path.join(repo, 'logs', 'agent-handoff.md');
+    fs.writeFileSync(handoff, '# Handoff\n\n## earlier: the agent\'s own addendum\n');
+    const starts = state().starts;
+    const oldHost = state().hostPid;
+    const history = fs.readdirSync(path.join(repo, 'logs', 'trim-history')).length;
+    const archives = fs.readdirSync(path.join(root, 'copilot', 'session-archive', SID)).length;
+    const r = await cli('watch');
+    assert.equal(r.code, 0, r.out);
+    assert.match(r.out, /WARN: forced trim of 00000000-0000-4000-8000-000000000001: .*every check passed/);
+    assert.match(r.out, /stopping host/);
+    assert.match(r.out, /archived full log/);
+    assert.match(r.out, /appended the forced-trim note/);
+    assert.match(r.out, /continue try 1: ok/);
+    assert.match(r.out, /notify: Agent log force-trimmed and resumed/);
+    assert.ok(!pidAlive(oldHost));
+    assert.equal(state().starts, starts + 1);
+    assert.ok(pidAlive(state().hostPid), 'host restarted');
+    assert.equal(fs.readdirSync(path.join(root, 'copilot', 'session-archive', SID)).length, archives + 1);
+    assert.equal(fs.readdirSync(path.join(repo, 'logs', 'trim-history')).length, history, 'no request to archive');
+    assert.ok(!fs.existsSync(dueFile()), 'the overdue record is cleared');
+
+    const note = fs.readFileSync(handoff, 'utf8');
+    assert.match(note, /^# Handoff\n\n## earlier: the agent's own addendum\n\n## \d{4}-\d\d-\d\dT[\d:]+Z: forced log trim \(written by the copilot-forever watcher, not by you\)/);
+    assert.match(note, /\n> summary of earlier work\n/);
+
+    const text = received().at(-1).message.text;
+    assert.match(text, /^Continue\. Your session log passed 0\.001 MiB with a trim due for 30 h and no request, so the watcher trimmed it itself \(a forced trim\)/);
+    assert.match(text, /Re-read logs\/agent-handoff\.md: its last addendum is the watcher's note on the forced trim/);
+    assert.match(text, / Session log: [\d.]+ MiB, trim threshold 0\.001 MiB, trim_due: (true|false)\./, 'the continue carries the trim status');
+  });
 });
 
 test('host status and host stop --dry-run find the host and leave it running', async () => {

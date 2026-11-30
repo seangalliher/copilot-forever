@@ -72,26 +72,38 @@ export function etimeSeconds(v) {
   return ((Number(m[1] ?? 0) * 24 + Number(m[2] ?? 0)) * 60 + Number(m[3])) * 60 + Number(m[4]);
 }
 
+/** Seconds in a `ps -o time` value: `[dd-][hh:]mm:ss[.ff]` (Linux and macOS). NaN if it does not parse. */
+export function cpuTimeSeconds(v) {
+  const m = /^\s*(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+(?:\.\d+)?)\s*$/.exec(String(v));
+  if (!m) return NaN;
+  return ((Number(m[1] ?? 0) * 24 + Number(m[2] ?? 0)) * 60 + Number(m[3])) * 60 + Number(m[4]);
+}
+
+const baseName = (p) => String(p ?? '').split(/[\\/]/).pop() ?? '';
+
 /**
- * Snapshot of all processes: Map pid -> { ppid, exe, start }. `start` is the start time in ms
- * (NaN if unknown); `exe` may be empty, e.g. for another user's process.
+ * Snapshot of all processes: Map pid -> { ppid, exe, name, start, cpu }. `start` is the start
+ * time in ms (NaN if unknown); `exe` may be empty, e.g. for another user's process; `name` is the
+ * executable's file name; `cpu` is the CPU time used so far, in seconds (NaN if unknown).
  * Windows: one CIM query through PowerShell. macOS/Linux: `ps`.
  */
 export async function processTable() {
   const table = new Map();
   if (isWindows) {
-    const ps = 'Get-CimInstance Win32_Process | ForEach-Object { "{0}`t{1}`t{2}`t{3}" -f $_.ProcessId, $_.ParentProcessId, $_.ExecutablePath, $(if ($_.CreationDate) { $_.CreationDate.ToUniversalTime().ToString("o") }) }';
+    const ps = 'Get-CimInstance Win32_Process | ForEach-Object { "{0}`t{1}`t{2}`t{3}`t{4}`t{5}" -f $_.ProcessId, $_.ParentProcessId, $_.ExecutablePath, $(if ($_.CreationDate) { $_.CreationDate.ToUniversalTime().ToString("o") }), $_.Name, ([uint64]$_.KernelModeTime + [uint64]$_.UserModeTime) }';
     const r = await run(sys32('WindowsPowerShell\\v1.0\\powershell.exe'), ['-NoProfile', '-NonInteractive', '-Command', ps], { timeoutMs: 60000 });
     for (const line of r.stdout.split(/\r?\n/)) {
-      const [pid, ppid, exe, start] = line.split('\t');
-      if (/^\d+$/.test(pid ?? '')) table.set(Number(pid), { ppid: Number(ppid), exe: exe || '', start: start ? Date.parse(start) : NaN });
+      const [pid, ppid, exe, start, name, cpu] = line.split('\t');
+      if (!/^\d+$/.test(pid ?? '')) continue;
+      // KernelModeTime and UserModeTime are in 100 ns units.
+      table.set(Number(pid), { ppid: Number(ppid), exe: exe || '', name: name || baseName(exe), start: start ? Date.parse(start) : NaN, cpu: /^\d+$/.test(cpu ?? '') ? Number(cpu) / 1e7 : NaN });
     }
   } else {
     const now = Date.now();
-    const r = await run('ps', ['-A', '-o', 'pid=', '-o', 'ppid=', '-o', 'etime=', '-o', 'comm='], { timeoutMs: 30000 });
+    const r = await run('ps', ['-A', '-o', 'pid=', '-o', 'ppid=', '-o', 'etime=', '-o', 'time=', '-o', 'comm='], { timeoutMs: 30000 });
     for (const line of r.stdout.split('\n')) {
-      const m = /^\s*(\d+)\s+(\d+)\s+(\S+)\s+(.*)$/.exec(line);
-      if (m) table.set(Number(m[1]), { ppid: Number(m[2]), exe: m[4].trim(), start: now - etimeSeconds(m[3]) * 1000 });
+      const m = /^\s*(\d+)\s+(\d+)\s+(\S+)\s+(\S+)\s+(.*)$/.exec(line);
+      if (m) table.set(Number(m[1]), { ppid: Number(m[2]), exe: m[5].trim(), name: baseName(m[5].trim()), start: now - etimeSeconds(m[3]) * 1000, cpu: cpuTimeSeconds(m[4]) });
     }
   }
   return table;

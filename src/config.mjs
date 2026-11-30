@@ -33,6 +33,20 @@ export const DEFAULTS = Object.freeze({
   trim: {
     thresholdMiB: 400,
     archiveDir: null, // default: <copilotHome>/session-archive
+    // Escalation of an overdue trim (src/escalate.mjs). When trim_due has been true this long, the
+    // watcher sends the session a message asking for the trim at its next safe point. 0 = off.
+    nudgeAfterMinutes: 120,
+    // ... and again at most this often while it stays due.
+    nudgeEveryMinutes: 60,
+    // When trim_due has been true this long, a desktop notification (repeated this often). 0 = off.
+    notifyAfterMinutes: 720,
+    // Forced trim: at this log size the watcher trims without a request, but only after checking for
+    // itself that the session is idle and nothing runs under the host. null = 2 x thresholdMiB; 0 = off.
+    forceAtMiB: null,
+    // A forced trim needs the log quiet this long (and at least watch.quietSeconds).
+    forceQuietMinutes: 20,
+    // A process under the host that uses more CPU than this between the two idle checks is working.
+    forceCpuSeconds: 2,
   },
   watch: {
     intervalMinutes: 10,
@@ -146,7 +160,13 @@ export function validate(cfg) {
   }
   if (!['auto', 'direct'].includes(cfg.host.startVia)) p.push("host.startVia must be 'auto' or 'direct'");
   if (!Array.isArray(cfg.host.passEnv)) p.push('host.passEnv must be an array of names');
-  if (typeof cfg.trim.thresholdMiB !== 'number' || cfg.trim.thresholdMiB <= 0) p.push('trim.thresholdMiB must be a positive number');
+  const t = cfg.trim;
+  if (typeof t.thresholdMiB !== 'number' || t.thresholdMiB <= 0) p.push('trim.thresholdMiB must be a positive number');
+  for (const k of ['nudgeAfterMinutes', 'nudgeEveryMinutes', 'notifyAfterMinutes', 'forceQuietMinutes']) if (!isPosInt(t[k])) p.push(`trim.${k} must be a non-negative integer`);
+  if (t.nudgeEveryMinutes < 1) p.push('trim.nudgeEveryMinutes must be at least 1');
+  if (t.forceAtMiB !== null && (typeof t.forceAtMiB !== 'number' || t.forceAtMiB < 0)) p.push('trim.forceAtMiB must be null (2 x thresholdMiB), 0 (off) or a size in MiB');
+  else if (t.forceAtMiB && t.forceAtMiB < t.thresholdMiB) p.push('trim.forceAtMiB must be at least trim.thresholdMiB');
+  if (typeof t.forceCpuSeconds !== 'number' || !(t.forceCpuSeconds > 0)) p.push('trim.forceCpuSeconds must be a positive number');
   for (const [k, v] of Object.entries(cfg.watch)) if (!isPosInt(v)) p.push(`watch.${k} must be a non-negative integer`);
   if (cfg.watch.intervalMinutes < 1) p.push('watch.intervalMinutes must be at least 1');
   if (cfg.watch.continueTries < 1) p.push('watch.continueTries must be at least 1');
@@ -210,6 +230,7 @@ export function resolveConfig(raw, baseDir, file = null) {
   cfg.staleStateFile = path.join(cfg.stateDir, `stale-${cfg.instanceName}.json`);
   cfg.sharedStateFile = path.join(cfg.stateDir, `shared-${cfg.instanceName}.json`);
   cfg.pendingContinueFile = path.join(cfg.stateDir, `pending-continue-${cfg.instanceName}.json`);
+  cfg.trimDueStateFile = path.join(cfg.stateDir, `trim-due-${cfg.instanceName}.json`);
   cfg.installMarker = path.join(cfg.stateDir, `installed-${cfg.instanceName}.json`);
   return cfg;
 }
