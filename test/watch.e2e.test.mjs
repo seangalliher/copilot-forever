@@ -353,6 +353,17 @@ test('watch --dry-run prints the forced-trim decisions and changes nothing', asy
 const forcedCfg = { trim: { forceAtMiB: 0.001, forceQuietMinutes: 0, forceCpuSeconds: 0.3, nudgeAfterMinutes: 0, notifyAfterMinutes: 0 }, watch: { idleRecheckSeconds: 2 } };
 
 test('a forced trim refuses while a process under the host works, and notifies instead', async () => {
+  try {
+    await refuseWhileBusy();
+  } finally {
+    // Stop the busy child even when an assertion failed, so the next test sees an idle host.
+    const workPid = state().workPid;
+    fs.writeFileSync(stateFile, JSON.stringify({ ...state(), work: false }));
+    assert.ok(await until(() => !workPid || !pidAlive(workPid)), 'the busy child stopped');
+  }
+});
+
+async function refuseWhileBusy() {
   await withConfig(forcedCfg, async () => {
     writeDue(30);
     fs.writeFileSync(stateFile, JSON.stringify({ ...state(), work: true }));
@@ -368,11 +379,10 @@ test('a forced trim refuses while a process under the host works, and notifies i
     assert.equal(state().hostPid, hostPid);
     assert.ok(pidAlive(hostPid));
     assert.equal(fs.readFileSync(eventsFile, 'utf8'), logBefore);
+    // Only the busy child is named: the host's idle processes are the same across both checks.
+    assert.doesNotMatch(r.out, /started under the host|exited during the idle check/);
   });
-  const workPid = state().workPid;
-  fs.writeFileSync(stateFile, JSON.stringify({ ...state(), work: false }));
-  assert.ok(await until(() => !pidAlive(workPid)), 'the busy child stopped');
-});
+}
 
 test('a forced trim with every check passing writes its handoff note, trims, restarts the host and says so in its continue', async () => {
   await withConfig(forcedCfg, async () => {

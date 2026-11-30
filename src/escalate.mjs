@@ -78,7 +78,7 @@ export function busyProcesses(before, after, { hostPid, runtimePid, cpuSeconds, 
     for (const pid of descendants(t, hostPid)) {
       const e = t.get(pid);
       if (own.has(pid) || isConsoleHost(e)) continue;
-      m.set(`${pid}@${e.start}`, { pid, ...e });
+      m.set(pid, { pid, ...e });
     }
     return m;
   };
@@ -86,17 +86,34 @@ export function busyProcesses(before, after, { hostPid, runtimePid, cpuSeconds, 
   const b = work(after);
   const label = (e) => `${e.name || e.exe || 'process'} (pid ${e.pid})`;
   const out = [];
-  for (const [k, e] of b) {
+  const gone = new Set(a.keys());
+  for (const [pid, e] of b) {
+    const was = a.get(pid);
+    const same = was && sameStart(was.start, e.start);
+    if (same) gone.delete(pid);
     if (/copilot/i.test(e.name || e.exe || '')) out.push(`another Copilot runtime ${label(e)} runs under the host`);
-    else if (!a.has(k)) out.push(`${label(e)} started under the host during the idle check`);
+    else if (!same) out.push(`${label(e)} started under the host during the idle check`);
     else {
-      const used = e.cpu - a.get(k).cpu;
+      const used = e.cpu - was.cpu;
       if (!Number.isFinite(used)) out.push(`the CPU time of ${label(e)} is unknown`);
       else if (used > cpuSeconds) out.push(`${label(e)} used ${Math.round(used * 10) / 10} s of CPU${seconds ? ` in ${seconds} s` : ''}`);
     }
   }
-  for (const [k, e] of a) if (!b.has(k)) out.push(`${label(e)} exited during the idle check`);
+  for (const pid of gone) out.push(`${label(a.get(pid))} exited during the idle check`);
   return out;
+}
+
+/**
+ * Whether two snapshots' start times are one process's. On macOS and Linux the start time is the
+ * snapshot's clock minus `ps -o etime` (whole seconds), so it moves by up to about a second between
+ * snapshots of the same process; matching exactly made every process look like one that exited and
+ * another that started, and a forced trim could never pass there. A PID reused within this slack
+ * is not told apart; reuse that fast is not expected.
+ */
+export const START_SLACK_MS = 3000;
+function sameStart(a, b) {
+  if (!Number.isFinite(a) || !Number.isFinite(b)) return !Number.isFinite(a) && !Number.isFinite(b);
+  return Math.abs(a - b) <= START_SLACK_MS;
 }
 
 /** The first lines of the summary of the compaction a trim cuts at, or ''. */
