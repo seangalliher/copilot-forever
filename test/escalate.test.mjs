@@ -195,7 +195,10 @@ test('busyProcesses: a working, new, exited or unmeasured process under the host
   assert.deepEqual(busy(tree(), tree({ 30: { cpu: 14 } })), ['pwsh.exe (pid 30) used 12 s of CPU in 90 s']);
   assert.deepEqual(busy(tree(), tree({ 31: { ppid: 30, name: 'node.exe', start: 9, cpu: 0 } })), ['node.exe (pid 31) started under the host during the idle check']);
   assert.deepEqual(busy(tree({ 31: { ppid: 30, name: 'node.exe', start: 9, cpu: 0 } }), tree()), ['node.exe (pid 31) exited during the idle check']);
-  assert.deepEqual(busy(tree(), tree({ 30: { start: 7 } })), ['pwsh.exe (pid 30) started under the host during the idle check', 'pwsh.exe (pid 30) exited during the idle check'], 'a reused pid is another process');
+  assert.deepEqual(busy(tree(), tree({ 30: { start: 5 + 60000 } })), ['pwsh.exe (pid 30) started under the host during the idle check', 'pwsh.exe (pid 30) exited during the idle check'], 'a reused pid is another process');
+  // macOS and Linux derive the start from ps etime, so it moves by up to a second between snapshots.
+  assert.deepEqual(busy(tree({ 30: { start: 1_000_000 } }), tree({ 30: { start: 1_000_000 + 1400 } })), [], 'start-time jitter is the same process');
+  assert.deepEqual(busy(tree({ 30: { start: NaN } }), tree({ 30: { start: NaN } })), [], 'an unknown start on both sides is the same process');
   assert.deepEqual(busy(tree(), tree({ 30: { cpu: NaN } })), ['the CPU time of pwsh.exe (pid 30) is unknown']);
   const sub = { 40: { ppid: 20, name: 'copilot-runtime.exe', start: 3, cpu: 1 } };
   assert.deepEqual(busy(tree(sub), tree(sub)), ['another Copilot runtime copilot-runtime.exe (pid 40) runs under the host']);
