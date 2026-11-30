@@ -21,9 +21,10 @@ import { continueSession, connect, findSessionUri } from './ahp.mjs';
 import { continueMessage } from './config.mjs';
 import { busyProcesses, compactionSummaryHead, forcedContinueText, forcedHandoffNote, logSize, maybeEscalate, withTrimStatus } from './escalate.mjs';
 import { agentPs, activeRepoSessions, findStandaloneHost, readToken, startHost, stopHost } from './host.mjs';
+import { tailEvents } from './logtail.mjs';
 import { notify } from './notify.mjs';
 import { maybeResume, maybeStallResume } from './resume.mjs';
-import { isListening, pidAlive, processTable } from './proc.mjs';
+import { isListening, onRun, pidAlive, processTable } from './proc.mjs';
 import { checkSchema, readEvents } from './schema.mjs';
 import { checkVersions, findSession, notIdleReason, readFirstEvent, sharedSessions, staleHostStatus } from './session.mjs';
 import { findCut, trimSession } from './trim.mjs';
@@ -133,15 +134,64 @@ export async function watchOnce(cfg, log, { dryRun = false, force = false } = {}
     log.info('another watcher run is in progress; skipping');
     return { state: 'locked' };
   }
+  const timer = runTimer();
+  // Every helper this run starts is hidden (windowsHide: no console window, also under Task
+  // Scheduler on the operator's desktop); what ran is logged once at the end instead.
+  const helpers = [];
+  const stopRecording = onRun((h) => helpers.push(h));
   try {
-    return await watchInner(cfg, log, { dryRun, force });
+    return await watchInner(cfg, log, { dryRun, force, timer });
   } finally {
+    stopRecording();
+    if (helpers.length) log.info(`helpers this run (all hidden, no console window): ${helperSummary(helpers)}`);
+    const slow = timer.slow(cfg.watch.slowRunSeconds);
+    if (slow) log.warn(slow);
     release();
   }
 }
 
-async function watchInner(cfg, log, { dryRun, force }) {
-  // ---- every run: status file -------------------------------------------------------------
+/** Times a run's steps. mark(name) ends the step in progress and starts `name`. */
+export function runTimer(now = () => Date.now()) {
+  const t0 = now();
+  const steps = [];
+  let cur = { name: 'start', at: t0 };
+  return {
+    mark(name) {
+      const t = now();
+      steps.push({ name: cur.name, ms: t - cur.at });
+      cur = { name, at: t };
+    },
+    /** A warning when the run took longer than limitSeconds (0 = never), naming its slowest steps. */
+    slow(limitSeconds) {
+      const t = now();
+      const total = (t - t0) / 1000;
+      if (!limitSeconds || total <= limitSeconds) return null;
+      const all = [...steps, { name: cur.name, ms: t - cur.at }].filter((x) => x.ms >= 1000).sort((a, b) => b.ms - a.ms).slice(0, 4);
+      return `this run took ${Math.round(total)} s, over watch.slowRunSeconds (${limitSeconds} s); while a run lasts, the scheduler skips the next ones, trims included. Slowest steps: ${all.map((x) => `${x.name} ${Math.round(x.ms / 1000)} s`).join(', ') || 'none over 1 s'}`;
+    },
+  };
+}
+
+/** "code agent ps x2 (3.1 s), powershell.exe x3 (5.0 s)" */
+export function helperSummary(helpers) {
+  const by = new Map();
+  for (const h of helpers) {
+    const e = by.get(h.label) ?? { n: 0, ms: 0, failed: 0 };
+    e.n += 1;
+    e.ms += h.ms;
+    if (h.code !== 0) e.failed += 1;
+    by.set(h.label, e);
+  }
+  return [...by].map(([label, e]) => `${label} x${e.n} (${(e.ms / 1000).toFixed(1)} s${e.failed ? `, ${e.failed} failed` : ''})`).join(', ');
+}
+
+async function watchInner(cfg, log, { dryRun, force, timer = runTimer() }) {
+  // ---- every run: the trim request first, then the status file --------------------------------
+  // The request is read before anything slow, and again before each slow check below, so a run that
+  // started just before the agent asked still trims (or leaves the trim to the next run quickly).
+  let request = readRequest(cfg, log);
+  if (request) log.info('trim request found');
+  timer.mark('host listing');
   let hosts;
   try {
     hosts = await agentPs(cfg);
@@ -150,7 +200,6 @@ async function watchInner(cfg, log, { dryRun, force }) {
     hosts = [];
   }
   let hostInfo = findStandaloneHost(hosts, cfg.host.port);
-  const request = readRequest(cfg, log);
   if (!hostInfo) {
     if (request) log.info(`trim requested but no standalone host on port ${cfg.host.port} is running; nothing done`);
     else if (dryRun) log.info(`no standalone host on port ${cfg.host.port}`);
@@ -159,18 +208,21 @@ async function watchInner(cfg, log, { dryRun, force }) {
   const hostPid = Number(hostInfo.host.pid);
   // Before the session lookup: after a host restart the trimmed session holds no runtime lock until
   // a message loads it, so findSession finds nothing until the owed continue goes through.
+  timer.mark('pending continue');
   let pending;
   try {
     pending = await maybePendingContinue(cfg, log, {
       dryRun,
       listening: () => isListening(cfg.host.port),
-      send: (uri, text, sessionDir) => sendContinue(cfg, log, uri, text, { sessionDir }),
+      // The host restarted since the trim, so this may be the session's first turn on it.
+      send: (uri, text, sessionDir) => sendContinue(cfg, log, uri, text, { sessionDir, firstTurn: true }),
       notify: (title, body) => notify(cfg, log, title, body),
     });
   } catch (e) {
     log.warn(`pending continue check failed: ${e.message}`);
     pending = { state: 'error' };
   }
+  timer.mark('session lookup');
   const table = await processTable();
   let shared;
   try {
@@ -214,16 +266,28 @@ async function watchInner(cfg, log, { dryRun, force }) {
     log.warn(`stale host check failed: ${e.message}`);
     stale = { state: 'error' };
   }
-  if (!request) {
+  // A request written while this run worked: trim now rather than spend the run on other checks.
+  const requestedNow = () => {
+    if (request) return true;
+    request = readRequest(cfg, log);
+    if (request) log.info('trim request found during this run; going to the trim now');
+    return !!request;
+  };
+  checks: if (!requestedNow()) {
     const io = {
       hostInfo, session, ahpSession, dryRun,
       send: (text) => sendContinue(cfg, log, ahpSession, text, { sessionDir: session.dir }),
       notify: (title, body) => notify(cfg, log, title, body),
     };
     const SENT = ['resumed', 'resume-failed', 'would-resume'];
+    timer.mark('network resume check');
     const resume = await maybeResume(cfg, log, io);
+    if (!SENT.includes(resume.state) && requestedNow()) break checks;
+    timer.mark('stall resume check');
     // A network resume this run already sent a continue (or is waiting on one); check stalls next run.
     const stall = SENT.includes(resume.state) ? { state: 'skipped' } : await maybeStallResume(cfg, log, io);
+    if (!SENT.includes(stall.state) && requestedNow()) break checks;
+    timer.mark('overdue trim check');
     let escalate;
     try {
       escalate = await maybeEscalate(cfg, log, {
@@ -243,6 +307,7 @@ async function watchInner(cfg, log, { dryRun, force }) {
   }
 
   // ---- trim run ------------------------------------------------------------------------------
+  timer.mark('trim');
   log.info(`trim requested for ${session.id} (${st.size_mib} MiB, runtime ${session.runtimePid}, host ${hostPid})`);
   if (request.session_id && request.session_id !== session.id) {
     log.warn(`the request names session ${request.session_id}, but the running session is ${session.id}; not trimming`);
@@ -435,7 +500,7 @@ async function performTrim(cfg, log, { hostPid, session, ahpSession, pending, fo
       ? (trim ? forcedContinueText(cfg, forced.overdue) : `Continue. The watcher stopped the session for a forced log trim, but the trim failed (${trimError}); the full log is intact. Anything that was running was stopped with the host: check git state and any work you had started, then resume.`)
       : (trim ? continueMessage(cfg) : `${continueMessage(cfg)} Note: the log trim failed (${trimError}); the full log is intact.`);
     const sentAt = Date.now();
-    const r = await sendContinue(cfg, log, ahpSession, text, { sessionDir: session.dir });
+    const r = await sendContinue(cfg, log, ahpSession, text, { sessionDir: session.dir, firstTurn: true });
     resumed = r.ok;
     lastDetail = r.detail;
     // Accepted is not working: the restarted host may have no Copilot sign-in yet.
@@ -481,40 +546,21 @@ async function performTrim(cfg, log, { hostPid, session, ahpSession, pending, fo
 
 export const AUTH_MISSING = /No GitHub OAuth token|Copilot HMAC key|not signed in to GitHub|no Copilot token/i;
 const WORKING = new Set(['assistant.message', 'tool.execution_start', 'assistant.reasoning']);
-const TAIL_BYTES = 256 * 1024;
-
-/** The last whole lines of a file (at most TAIL_BYTES), or [] if it cannot be read. */
-function tailLines(file) {
-  let fd;
-  try {
-    fd = fs.openSync(file, 'r');
-    const size = fs.fstatSync(fd).size;
-    const len = Math.min(size, TAIL_BYTES);
-    const buf = Buffer.alloc(len);
-    fs.readSync(fd, buf, 0, len, size - len);
-    const lines = buf.toString('utf8').split('\n');
-    if (len < size) lines.shift(); // a partial first line
-    return lines;
-  } catch {
-    return [];
-  } finally {
-    if (fd !== undefined) fs.closeSync(fd);
-  }
-}
-
 /**
  * The turn's first outcome among log lines with a timestamp at or after sinceMs: 'working' (the
  * model answered or a tool started), 'auth' (a session.error saying the host has no Copilot
  * sign-in), 'error' (any other session.error), or null (neither yet).
- * @param {string[]} lines
+ * @param {Array<string | any>} lines log lines, or events already parsed
  * @param {number} sinceMs
  * @returns {{ outcome: 'working'|'auth'|'error', detail: string } | null}
  */
 export function classifyTurn(lines, sinceMs) {
   for (const line of lines) {
-    if (!line.trim()) continue;
-    let e;
-    try { e = JSON.parse(line); } catch { continue; }
+    let e = line;
+    if (typeof line === 'string') {
+      if (!line.trim()) continue;
+      try { e = JSON.parse(line); } catch { continue; }
+    }
     const t = Date.parse(e?.timestamp);
     if (!Number.isFinite(t) || t < sinceMs) continue;
     if (WORKING.has(e.type)) return { outcome: 'working', detail: e.type };
@@ -536,7 +582,7 @@ export function classifyTurn(lines, sinceMs) {
 export async function turnOutcome(eventsFile, sinceMs, { timeoutMs = 90000, pollMs = 5000, quietMs = 2000 } = {}) {
   const deadline = Date.now() + timeoutMs;
   for (;;) {
-    const r = classifyTurn(tailLines(eventsFile), sinceMs);
+    const r = classifyTurn(recentEvents(eventsFile), sinceMs);
     if (r) {
       if (r.outcome === 'auth') await settle(eventsFile, quietMs);
       return r;
@@ -544,6 +590,29 @@ export async function turnOutcome(eventsFile, sinceMs, { timeoutMs = 90000, poll
     if (Date.now() >= deadline) return { outcome: 'unknown', detail: `no work or error logged within ${Math.round(timeoutMs / 1000)} s` };
     await sleep(Math.min(pollMs, Math.max(0, deadline - Date.now())));
   }
+}
+
+/** The log's last events, bounded per line (one event can be megabytes), or [] if unreadable. */
+function recentEvents(file) {
+  try { return tailEvents(file, { maxEvents: 300, maxScanBytes: 64 * 1048576 }); } catch { return []; }
+}
+
+/**
+ * Whether the session log advanced after a continue sent at sentAtMs: the first event logged at or
+ * after it (preferring one that shows work), else a log that grew. Returns the delay in seconds, or
+ * null when nothing was written.
+ * @returns {{ delaySeconds: number, what: string } | null}
+ */
+export function logAdvancedSince(eventsFile, sentAtMs, sizeAtSend) {
+  const after = recentEvents(eventsFile).filter((e) => Date.parse(e?.timestamp) >= sentAtMs);
+  const first = after.find((e) => WORKING.has(e.type)) ?? after[0];
+  const delay = (ms) => Math.max(0, Math.round((ms - sentAtMs) / 1000));
+  if (first) return { delaySeconds: delay(Date.parse(first.timestamp)), what: first.type };
+  try {
+    const st = fs.statSync(eventsFile);
+    if (st.size > sizeAtSend) return { delaySeconds: delay(st.mtimeMs), what: 'log write' };
+  } catch { /* no log */ }
+  return null;
 }
 
 /** Wait (at most a few quiet periods) until the file's mtime stops changing. */
@@ -680,22 +749,36 @@ function archiveRequest(cfg, tag) {
 
 /**
  * Send a message to the session, with retries. With sessionDir, the log's trim status (size,
- * threshold, trim_due, measured now) is appended, so the agent sees it even if it skips the status file.
+ * threshold, trim_due, measured now) is appended, so the agent sees it even if it skips the status
+ * file. firstTurn: the session's first turn on a restarted host, which can take minutes to start
+ * on a large log (seen: 3 min 13 s after a trim), so the first try waits
+ * watch.firstTurnTimeoutSeconds. When a try times out, the session log is checked: if it advanced
+ * after the send, the agent started late, and that counts as sent, with its delay. A later try sees
+ * a turn that did start as a busy chat and sends nothing.
  * @param {any} cfg @param {any} log @param {string} ahpSession @param {string} text
- * @param {{ sessionDir?: string, tries?: number }} [o]
+ * @param {{ sessionDir?: string, tries?: number, firstTurn?: boolean, send?: (o: any) => Promise<{ ok: boolean, detail: string }> }} [o]
  */
-async function sendContinue(cfg, log, ahpSession, text, { sessionDir = undefined, tries = cfg.watch.continueTries } = {}) {
+export async function sendContinue(cfg, log, ahpSession, text, { sessionDir = undefined, tries = cfg.watch.continueTries, firstTurn = false, send = continueSession } = {}) {
   if (sessionDir) text = withTrimStatus(cfg, text, logSize(sessionDir));
+  const eventsFile = sessionDir ? path.join(sessionDir, 'events.jsonl') : null;
+  /** @type {{ ok: boolean, detail: string, lateSeconds?: number }} */
   let r = { ok: false, detail: '' };
   for (let t = 1; t <= tries; t++) {
+    const waitS = firstTurn && t === 1 ? Math.max(cfg.watch.firstTurnTimeoutSeconds, cfg.watch.continueTimeoutSeconds) : cfg.watch.continueTimeoutSeconds;
+    const sentAt = Date.now();
+    const sizeAt = eventsFile ? logSize(sessionDir) : NaN;
     try {
-      r = await continueSession({
+      r = await send({
         port: cfg.host.port, token: readToken(cfg), sessionUri: ahpSession, text, log,
-        timeoutMs: cfg.watch.continueTimeoutSeconds * 1000,
+        timeoutMs: waitS * 1000,
         expectAgent: path.basename(cfg.agentFile), agentUri: vscodeFileUri(cfg.agentFile),
       });
     } catch (e) {
       r = { ok: false, detail: e.message };
+    }
+    if (!r.ok && eventsFile && /did not start working within/.test(r.detail)) {
+      const late = logAdvancedSince(eventsFile, sentAt, sizeAt);
+      if (late) r = { ok: true, detail: `the agent started late: the session log advanced ${late.delaySeconds} s after the send (${late.what}), though no turn action arrived within ${waitS} s`, lateSeconds: late.delaySeconds };
     }
     log.info(`continue try ${t}: ${r.ok ? 'ok' : 'failed'}: ${r.detail}`);
     if (r.ok) break;

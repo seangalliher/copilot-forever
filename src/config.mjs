@@ -70,6 +70,13 @@ export const DEFAULTS = Object.freeze({
     // owed and is retried this many runs (about a day at 10-minute runs): it lasts until someone
     // opens VS Code, which reconnects to the host and passes the sign-in.
     pendingContinueAuthMaxTries: 144,
+    // The first continue after a host restart (a trim's, or a pending one): the session loads its
+    // log first, which on a large log can take minutes (seen: the turn started 3 min 13 s after the
+    // send). The first try waits this long instead of continueTimeoutSeconds.
+    firstTurnTimeoutSeconds: 480,
+    // Warn when one watcher run takes longer than this, with its slowest steps: while a run lasts,
+    // the scheduler skips the next ones, trims included. 0 = off.
+    slowRunSeconds: 600,
   },
   // Files the agent reads and writes, relative to repoFolder.
   files: {

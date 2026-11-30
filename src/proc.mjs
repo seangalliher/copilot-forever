@@ -5,6 +5,32 @@ import net from 'node:net';
 import { isWindows, sleep, sys32 } from './util.mjs';
 
 /**
+ * Options for every child process this kit starts: always windowsHide, so no console window
+ * appears on Windows (the scheduled watcher runs on the operator's desktop, and a visible window per
+ * helper was seen there with the same design). Exported for tests.
+ * @template {Record<string, any>} T @param {T} o @returns {T & { windowsHide: true }}
+ */
+export function childOptions(o) {
+  return { ...o, windowsHide: /** @type {true} */ (true) };
+}
+
+/** @type {Set<(h: { label: string, code: number|null, ms: number, hidden: boolean }) => void>} */
+const runListeners = new Set();
+
+/** Call fn after each `run` finishes (the watcher logs what it ran). Returns a function that stops it. */
+export function onRun(fn) {
+  runListeners.add(fn);
+  return () => { runListeners.delete(fn); };
+}
+
+/** A short, secret-free name for a helper: the program and up to two short plain arguments. */
+export function helperLabel(cmd, args) {
+  const prog = String(cmd).split(/[\\/]/).pop();
+  const plain = args.filter((a) => /^[\w.:-]{1,24}$/.test(a) && !a.startsWith('-') && !/^\d+$/.test(a)).slice(0, 2);
+  return [prog, ...plain].join(' ');
+}
+
+/**
  * Run a command and collect its output. Never throws for a non-zero exit.
  * On Windows a `.cmd`/`.bat` file (e.g. VS Code's `code.cmd`) runs through cmd.exe.
  * @param {string} cmd
@@ -14,10 +40,13 @@ import { isWindows, sleep, sys32 } from './util.mjs';
  */
 export function run(cmd, args = [], { timeoutMs = 60000, env = undefined, cwd = undefined, input = undefined } = {}) {
   const [file, fileArgs, opts] = winWrap(cmd, args);
+  const options = childOptions({ timeout: timeoutMs, env, cwd, maxBuffer: 64 * 1048576, ...opts });
+  const t0 = Date.now();
   return new Promise((resolve) => {
-    const child = execFile(file, fileArgs, { timeout: timeoutMs, env, cwd, windowsHide: true, maxBuffer: 64 * 1048576, ...opts },
+    const child = execFile(file, fileArgs, options,
       (error, stdout, stderr) => {
         const code = error ? (typeof error.code === 'number' ? error.code : null) : 0;
+        for (const fn of runListeners) fn({ label: helperLabel(cmd, args), code, ms: Date.now() - t0, hidden: options.windowsHide === true });
         resolve({ code, stdout: String(stdout), stderr: String(stderr), error: error && code === null ? error : undefined });
       });
     if (input !== undefined) child.stdin.end(input);
@@ -177,14 +206,13 @@ export async function isListening(port, timeoutMs = 1500) {
 /** Start a detached background process whose output goes to `logFd`. Returns its PID. */
 export function spawnDetached(cmd, args, { env, cwd, logFd }) {
   const [file, fileArgs, opts] = winWrap(cmd, args);
-  const child = spawn(file, fileArgs, {
+  const child = spawn(file, fileArgs, childOptions({
     detached: true,
-    windowsHide: true,
     stdio: ['ignore', logFd ?? 'ignore', logFd ?? 'ignore'],
     env,
     cwd,
     ...opts,
-  });
+  }));
   child.unref();
   return child.pid;
 }

@@ -410,6 +410,26 @@ test('a forced trim with every check passing writes its handoff note, trims, res
   });
 });
 
+test('a trim request written while a run works is trimmed by that run, and the run logs its hidden helpers', async () => {
+  await withConfig({ trim: { forceAtMiB: 0, nudgeAfterMinutes: 0, notifyAfterMinutes: 0 } }, async () => {
+    const reqFile = path.join(repo, 'logs', 'trim-request.json');
+    assert.ok(!fs.existsSync(reqFile));
+    ageLog();
+    // The agent writes its request while the run is listing the host (before the slow checks).
+    fs.writeFileSync(stateFile, JSON.stringify({ ...state(), writeOnPs: { file: reqFile, text: JSON.stringify({ requested_at: new Date().toISOString(), session_id: SID }) } }));
+    const starts = state().starts;
+    const r = await cli('watch');
+    assert.equal(r.code, 0, r.out);
+    assert.match(r.out, /trim request found during this run; going to the trim now/);
+    assert.doesNotMatch(r.out, /network resume|stall resume|trim due for/);
+    assert.match(r.out, /trim requested for 00000000-0000-4000-8000-000000000001/);
+    assert.match(r.out, /archived full log/);
+    assert.equal(state().starts, starts + 1, 'host restarted by the trim');
+    assert.ok(!fs.existsSync(reqFile), 'request archived');
+    assert.match(r.out, /helpers this run \(all hidden, no console window\): .*node(\.exe)? agent ps x\d+ \([\d.]+ s\)/);
+  });
+});
+
 test('host status and host stop --dry-run find the host and leave it running', async () => {
   const s = state();
   const st = await cli('host', 'status');

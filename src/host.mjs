@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { addSecret, redact } from './log.mjs';
-import { isListening, killTree, pidAlive, run, spawnDetached, winWrap } from './proc.mjs';
+import { childOptions, isListening, killTree, pidAlive, run, spawnDetached, winWrap } from './proc.mjs';
 import { exists, isWindows, sys32, readJson, Refusal, samePath, sleep, uriToPath, waitFor } from './util.mjs';
 
 // Variables a GUI-less `code agent host` needs. Everything else (shell, IDE, other agents'
@@ -182,7 +182,7 @@ export async function startHost(cfg, log, { dryRun = false, foreground = false, 
 async function runForeground(cfg, log, cmd, args, token) {
   const [file, fileArgs, opts] = winWrap(cmd, args);
   const out = fs.createWriteStream(cfg.hostLogFile, { flags: 'a', mode: 0o600 });
-  const child = spawn(file, fileArgs, { env: cleanEnv(cfg), cwd: cfg.repoFolder, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true, ...opts });
+  const child = spawn(file, fileArgs, childOptions({ env: cleanEnv(cfg), cwd: cfg.repoFolder, stdio: ['ignore', 'pipe', 'pipe'], ...opts }));
   const pipe = (s) => s.on('data', (d) => out.write(redact(String(d).split(token).join('<redacted>'))));
   pipe(child.stdout); pipe(child.stderr);
   let exited = false;
