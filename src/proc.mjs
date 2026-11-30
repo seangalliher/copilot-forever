@@ -111,6 +111,22 @@ export function cpuTimeSeconds(v) {
 const baseName = (p) => String(p ?? '').split(/[\\/]/).pop() ?? '';
 
 /**
+ * A process's executable on macOS and Linux. On Linux `ps -o comm` is the main thread's name, which
+ * a program can change: Node 24 calls its main thread "MainThread" (seen in CI), so a busy `node`
+ * was reported as "MainThread". The /proc/<pid>/exe link names the executable itself; `comm` stays
+ * the fallback (another user's process, or no /proc). On macOS `comm` is already the executable's path.
+ * @param {number} pid @param {string} comm @param {string} [platform]
+ */
+export function executablePath(pid, comm, platform = process.platform) {
+  if (platform !== 'linux') return comm;
+  try {
+    return fs.readlinkSync(`/proc/${pid}/exe`).replace(/ \(deleted\)$/, '');
+  } catch {
+    return comm;
+  }
+}
+
+/**
  * Snapshot of all processes: Map pid -> { ppid, exe, name, start, cpu }. `start` is the start
  * time in ms (NaN if unknown); `exe` may be empty, e.g. for another user's process; `name` is the
  * executable's file name; `cpu` is the CPU time used so far, in seconds (NaN if unknown).
@@ -132,7 +148,9 @@ export async function processTable() {
     const r = await run('ps', ['-A', '-o', 'pid=', '-o', 'ppid=', '-o', 'etime=', '-o', 'time=', '-o', 'comm='], { timeoutMs: 30000 });
     for (const line of r.stdout.split('\n')) {
       const m = /^\s*(\d+)\s+(\d+)\s+(\S+)\s+(\S+)\s+(.*)$/.exec(line);
-      if (m) table.set(Number(m[1]), { ppid: Number(m[2]), exe: m[5].trim(), name: baseName(m[5].trim()), start: now - etimeSeconds(m[3]) * 1000, cpu: cpuTimeSeconds(m[4]) });
+      if (!m) continue;
+      const exe = executablePath(Number(m[1]), m[5].trim());
+      table.set(Number(m[1]), { ppid: Number(m[2]), exe, name: baseName(exe), start: now - etimeSeconds(m[3]) * 1000, cpu: cpuTimeSeconds(m[4]) });
     }
   }
   return table;
