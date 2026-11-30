@@ -14,7 +14,13 @@
   },
   "trim": {
     "thresholdMiB": 400,
-    "archiveDir": "~/.copilot/session-archive"
+    "archiveDir": "~/.copilot/session-archive",
+    "nudgeAfterMinutes": 120,
+    "nudgeEveryMinutes": 60,
+    "notifyAfterMinutes": 720,
+    "forceAtMiB": null,
+    "forceQuietMinutes": 20,
+    "forceCpuSeconds": 2
   },
   "watch": {
     "intervalMinutes": 10,
