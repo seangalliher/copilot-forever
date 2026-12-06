@@ -42,6 +42,23 @@ At **every safe point**, and **after every merge, PR or issue closure** (each on
 6. A message starting **"Trim due ("** means a trim has been due for hours and you have not requested it. Finish the step in hand, start nothing new, and at the next safe point do step 2. The watcher repeats it every hour or so while the trim stays due, and notifies the operator after about 12 hours.
 7. A message starting **"Continue. Your session log passed"** means the log grew far past the threshold with no request, so the watcher checked for itself that the session was idle and trimmed it anyway (a forced trim). Anything still running was stopped with the host. Read the last addendum in `{{handoff}}`: the watcher wrote it, with the start of your latest compaction summary; your own latest addendum is above it. Check git state and anything you had started, restart what was stopped, then resume.
 
+8. A message starting **"Continue. You ended the session with task_complete"** means you ended the session with no trim request and no stop marker. Finishing an item is not a stop: pick up the next item. If you did stop deliberately, write the stop marker (below) and stop again.
+9. A message starting **"Continue. The agent host's runtime restarted"** means the host's runtime restarted while your turn was running, so the tool call in progress was lost and its result will never arrive. Check git state and the output of any work that was running, rerun what was lost if it is still needed, then carry on.
+
 Every message from the watcher ends with the log's status, for example `Session log: 412.3 MiB, trim threshold 400 MiB, trim_due: true.` When it says `trim_due: true`, act on it as in step 2 even if you have not read `{{status}}`.
 
 Never write `{{request}}` while anything is running, and never edit `{{status}}`.
+
+## Deliberate stops: write the stop marker
+
+Before **any deliberate stop other than a log trim** (a decision, credential or access only a person can give, a blocker you cannot work around, nothing left to do, or a stop your instructions require), write `{{stopMarker}}`, then stop:
+
+```json
+{
+  "stopped_at": "2026-11-27T10:45:00Z",
+  "reason": "one line: why you stopped",
+  "needs": "one line: what a person has to do before you can go on"
+}
+```
+
+`stopped_at` is UTC and ends in `Z`. With the marker, the watcher leaves you stopped and notifies the operator once; it moves the marker to its history when you work again. Without it, the watcher treats the stop as a mistake and sends you a continue (step 8) about 15 minutes later. A log trim needs no marker: `{{request}}` explains that stop.
