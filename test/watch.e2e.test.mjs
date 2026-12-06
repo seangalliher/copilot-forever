@@ -440,6 +440,83 @@ test('a trim request written while a run works is trimmed by that run, and the r
   });
 });
 
+// ---- no live runtime holds the session: clean shutdown, unexplained stop, stop marker ----------
+
+/** The fixture log, then a turn that ends the session with task_complete minutesAgo ago and the runtime unloading it. */
+function stoppedLog(minutesAgo) {
+  const t = (m) => new Date(Date.now() - m * 60000).toISOString();
+  const ev = (i, type, data, m) => JSON.stringify({ type, data, id: `stop-${minutesAgo}-${i}`, timestamp: t(m), parentId: null });
+  const extra = [
+    ev(1, 'user.message', { content: 'next' }, minutesAgo + 2), ev(2, 'assistant.turn_start', {}, minutesAgo + 2),
+    ev(3, 'tool.execution_start', { toolName: 'task_complete', arguments: {} }, minutesAgo + 0.5),
+    ev(4, 'session.task_complete', {}, minutesAgo), ev(5, 'assistant.turn_end', {}, minutesAgo),
+    ev(6, 'hook.start', { hookType: 'sessionEnd' }, minutesAgo - 0.5), ev(7, 'session.shutdown', {}, minutesAgo - 0.6),
+  ];
+  fs.writeFileSync(eventsFile, fs.readFileSync(path.join(path.dirname(BIN), '..', 'test', 'fixtures', 'basic.jsonl'), 'utf8') + extra.join('\n') + '\n');
+  const a = (Date.now() - (minutesAgo - 1) * 60000) / 1000;
+  fs.utimesSync(eventsFile, a, a);
+}
+const dropLocks = () => { for (const n of fs.readdirSync(sessionDir)) if (/^inuse\.\d+\.lock$/.test(n)) fs.rmSync(path.join(sessionDir, n)); };
+
+test('a session the runtime unloaded after its trim request (clean shutdown) is trimmed', async () => {
+  fs.writeFileSync(stateFile, JSON.stringify({ ...state(), ahpBehavior: 'respond', turnEvents: null }));
+  const reqFile = path.join(repo, 'logs', 'trim-request.json');
+  fs.writeFileSync(reqFile, JSON.stringify({ requested_at: new Date(Date.now() - 10 * 60000).toISOString(), session_id: SID }));
+  stoppedLog(5);
+  dropLocks();
+  const r = await cli('watch');
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /shut down cleanly after its trim request \(no runtime holds it\); trimming/);
+  assert.match(r.out, /archived full log/);
+  assert.match(r.out, /continue try 1: ok/);
+  assert.ok(!fs.existsSync(reqFile), 'request moved');
+});
+
+test('a shutdown from before the trim request is not a clean shutdown: no trim, no runtime', async () => {
+  stoppedLog(30);
+  dropLocks();
+  const reqFile = path.join(repo, 'logs', 'trim-request.json');
+  fs.writeFileSync(reqFile, JSON.stringify({ requested_at: new Date().toISOString(), session_id: SID }));
+  const before = fs.readFileSync(eventsFile, 'utf8');
+  const r = await cli('watch');
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /trim requested, but session .* has no live runtime \(dead: none left a lock\); not trimming/);
+  assert.doesNotMatch(r.out, /stopping host/);
+  assert.equal(fs.readFileSync(eventsFile, 'utf8'), before);
+  fs.unlinkSync(reqFile);
+});
+
+test('an unexplained stop gets one continue that restates the rule; with a stop marker it is left stopped', async () => {
+  fs.writeFileSync(stateFile, JSON.stringify({ ...state(), turnEvents: 'working' }));
+  stoppedLog(20);
+  dropLocks();
+  const sentBefore = received().length;
+  let r = await cli('watch');
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /orphaned session: .* has no live runtime/);
+  assert.match(r.out, /stop resume try 1: ok, turn outcome: working/);
+  assert.match(r.out, /notify: Agent resumed after an unexplained stop/);
+  assert.equal(received().length, sentBefore + 1);
+  assert.match(received().at(-1).message.text, /^Continue\. You ended the session with task_complete at .* no stop marker \(logs\/agent-stop\.json\)\./);
+  assert.match(received().at(-1).message.text, / Session log: [\d.]+ MiB/, 'carries the trim status');
+
+  // The next stop is marked: no continue, one notice.
+  fs.writeFileSync(stateFile, JSON.stringify({ ...state(), turnEvents: null }));
+  stoppedLog(25);
+  dropLocks();
+  const marker = path.join(repo, 'logs', 'agent-stop.json');
+  fs.writeFileSync(marker, JSON.stringify({ stopped_at: new Date(Date.now() - 24 * 60000).toISOString().replace('Z', ''), reason: 'needs a product decision', needs: 'choose A or B' }));
+  r = await cli('watch');
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /not resuming; the agent recorded its stop: needs a product decision/);
+  assert.match(r.out, /notify: Agent stopped for you — needs a product decision Needs: choose A or B\./);
+  assert.equal(received().length, sentBefore + 1, 'no continue');
+  r = await cli('watch');
+  assert.doesNotMatch(r.out, /notify:/, 'notified once');
+  fs.rmSync(marker);
+  fs.writeFileSync(stateFile, JSON.stringify({ ...state(), turnEvents: null }));
+});
+
 test('host status and host stop --dry-run find the host and leave it running', async () => {
   const s = state();
   const st = await cli('host', 'status');

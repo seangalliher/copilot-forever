@@ -5,7 +5,13 @@
 //             (session id, AHP session URI, log size, trim_due).
 // Resume run: when no trim is requested and the last turn died on a network error, sends a
 //             continue once the model API answers again; and when the last turn ended waiting on
-//             background work whose completion never woke it (src/resume.mjs, stall resume).
+//             background work whose completion never woke it (src/resume.mjs, stall resume); and
+//             when the agent ended the session with no trim request or stop marker to explain it
+//             (src/stop.mjs, stop resume).
+// Orphaned:   when no live runtime holds the session the status file names (the host's runtime
+//             restarted, or unloaded the session after it stopped), it is never trimmed, except after
+//             a clean shutdown that followed its trim request; it is resumed if its turn was lost
+//             (src/stop.mjs, restart resume), and network, stall and stop resume still apply.
 // Trim run:   only when the agent has written the request file at a safe point and stopped.
 //             If the session is idle on two checks apart, it stops the host, trims the log
 //             (archiving the full log first), restarts the host, sends the continue message over
@@ -27,7 +33,8 @@ import { analyze, readSessionEvents, sessionFiles } from './report.mjs';
 import { maybeResume, maybeStallResume } from './resume.mjs';
 import { isListening, onRun, pidAlive, processTable } from './proc.mjs';
 import { checkSchema, readEvents } from './schema.mjs';
-import { checkVersions, findSession, notIdleReason, readFirstEvent, sharedSessions, staleHostStatus } from './session.mjs';
+import { checkVersions, cleanShutdownAfterRequest, findOrphanedSession, findSession, notIdleReason, readFirstEvent, sharedSessions, staleHostStatus } from './session.mjs';
+import { maybeRestartResume, maybeStopResume, workedSince } from './stop.mjs';
 import { findCut, trimSession } from './trim.mjs';
 import { exists, mib, nowIso, readJson, samePath, sleep, stampUtc, vscodeFileUri, writeJsonAtomic } from './util.mjs';
 
@@ -232,11 +239,14 @@ async function watchInner(cfg, log, { dryRun, force, timer = runTimer() }) {
     log.warn(`shared session check failed: ${e.message}`);
     shared = { state: 'error' };
   }
-  const session = findSession(cfg, hostPid, table);
+  /** @type {any} */
+  let session = findSession(cfg, hostPid, table);
+  if (!session) session = findOrphanedSession(cfg, table);
   if (!session) {
     if (request || dryRun) log.info(`no session for ${cfg.repoFolder} runs under host ${hostPid}${request ? '; trim requested but nothing done' : ''}`);
     return { state: 'no-session', hostPid, shared, pending };
   }
+  const dead = () => (session.deadPids?.length ? session.deadPids.join(', ') : 'none left a lock');
 
   // The AHP session URI differs from the Copilot session id. Taken from the host's active listing
   // while the agent works, else carried over from the last status file, else asked over AHP.
@@ -282,13 +292,35 @@ async function watchInner(cfg, log, { dryRun, force, timer = runTimer() }) {
     if (request) log.info('trim request found during this run; going to the trim now');
     return !!request;
   };
+  const io = {
+    hostInfo, session, ahpSession, dryRun,
+    send: (text) => sendContinue(cfg, log, ahpSession, text, { sessionDir: session.dir }),
+    notify: (title, body) => notify(cfg, log, title, body),
+    outcome: (sinceMs) => checkTurn(cfg, log, session.dir, sinceMs),
+    owe: ({ kind, text, at }) => recordPendingContinue(cfg, log, { ahpSession, sessionDir: session.dir, trimmedAt: at, reason: 'auth', kind, text }),
+  };
+  const SENT = ['resumed', 'resume-failed', 'would-resume'];
+
+  // ---- orphaned session: no live runtime holds it ---------------------------------------------
+  const cleanShutdown = session.orphaned && request && cleanShutdownAfterRequest(session, request);
+  if (cleanShutdown) log.info(`session ${session.id} shut down cleanly after its trim request (no runtime holds it); trimming`);
+  if (session.orphaned && !cleanShutdown) {
+    if (request) log.info(`trim requested, but session ${session.id} has no live runtime (dead: ${dead()}); not trimming`);
+    else log.info(`orphaned session: ${session.id} has no live runtime (dead: ${dead()})`);
+    timer.mark('restart resume check');
+    // The new runtime loads the session on this message, so its first turn may take minutes.
+    const restart = await maybeRestartResume(cfg, log, { ...io, send: (text) => sendContinue(cfg, log, /** @type {string} */ (ahpSession), text, { sessionDir: session.dir, firstTurn: true }) });
+    if (SENT.includes(restart.state) || requestedNow()) return { state: 'orphaned', status: st, restart, stale, shared, pending };
+    timer.mark('network resume check');
+    const resume = await maybeResume(cfg, log, io);
+    timer.mark('stall resume check');
+    const stall = SENT.includes(resume.state) ? { state: 'skipped' } : await maybeStallResume(cfg, log, io);
+    timer.mark('stop resume check');
+    const stop = SENT.includes(resume.state) || SENT.includes(stall.state) ? { state: 'skipped' } : await stopCheck(cfg, log, io);
+    return { state: 'orphaned', status: st, restart, resume, stall, stop, stale, shared, pending };
+  }
+
   checks: if (!requestedNow()) {
-    const io = {
-      hostInfo, session, ahpSession, dryRun,
-      send: (text) => sendContinue(cfg, log, ahpSession, text, { sessionDir: session.dir }),
-      notify: (title, body) => notify(cfg, log, title, body),
-    };
-    const SENT = ['resumed', 'resume-failed', 'would-resume'];
     timer.mark('network resume check');
     const resume = await maybeResume(cfg, log, io);
     if (!SENT.includes(resume.state) && requestedNow()) break checks;
@@ -296,12 +328,15 @@ async function watchInner(cfg, log, { dryRun, force, timer = runTimer() }) {
     // A network resume this run already sent a continue (or is waiting on one); check stalls next run.
     const stall = SENT.includes(resume.state) ? { state: 'skipped' } : await maybeStallResume(cfg, log, io);
     if (!SENT.includes(stall.state) && requestedNow()) break checks;
+    timer.mark('stop resume check');
+    const stop = SENT.includes(resume.state) || SENT.includes(stall.state) ? { state: 'skipped' } : await stopCheck(cfg, log, io);
+    if (!SENT.includes(stop.state) && requestedNow()) break checks;
     timer.mark('overdue trim check');
     let escalate;
     try {
       escalate = await maybeEscalate(cfg, log, {
         status: st, sizeBytes: session.size, dryRun,
-        sentThisRun: SENT.includes(resume.state) || SENT.includes(stall.state),
+        sentThisRun: [resume, stall, stop].some((x) => SENT.includes(x.state)),
         // One try per run: a nudge to a busy chat is refused, and the next run tries again.
         send: (text) => (ahpSession ? sendContinue(cfg, log, ahpSession, text, { tries: 1 }) : Promise.resolve({ ok: false, detail: 'no AHP session URI known' })),
         notify: (title, body) => notify(cfg, log, title, body),
@@ -312,7 +347,7 @@ async function watchInner(cfg, log, { dryRun, force, timer = runTimer() }) {
       escalate = { state: 'error' };
     }
     if (escalate.force?.state === 'trimmed') return { ...escalate.force.result, escalate, stale, shared };
-    return { state: 'status', status: st, resume, stall, stale, shared, pending, escalate, cost };
+    return { state: 'status', status: st, resume, stall, stop, stale, shared, pending, escalate, cost };
   }
 
   // ---- trim run ------------------------------------------------------------------------------
@@ -356,6 +391,16 @@ async function watchInner(cfg, log, { dryRun, force, timer = runTimer() }) {
     return { state: 'would-trim', status: st };
   }
   return performTrim(cfg, log, { hostPid, session, ahpSession, pending });
+}
+
+/** Stop resume, with a failure logged rather than ending the run. */
+async function stopCheck(cfg, log, io) {
+  try {
+    return await maybeStopResume(cfg, log, io);
+  } catch (e) {
+    log.warn(`stop resume check failed: ${e.message}`);
+    return { state: 'error' };
+  }
 }
 
 /**
@@ -700,14 +745,27 @@ const logMtime = (sessionDir) => {
   try { return fs.statSync(path.join(sessionDir, 'events.jsonl')).mtimeMs; } catch { return null; }
 };
 
-/** Record that the trim's continue is still owed. The log's mtime, taken now, tells later runs whether anyone resumed the session since. */
-export function recordPendingContinue(cfg, log, { ahpSession, sessionDir, trimmedAt, reason = 'not delivered', forced = false }) {
-  const p = { ahp_session: ahpSession, session_dir: sessionDir, trimmed_at: trimmedAt, reason, forced, log_mtime_ms: logMtime(sessionDir), tries: 0, gave_up: false };
+/**
+ * Record that a continue is still owed. kind 'trim' (the default): the trim's continue. kind 'stop'
+ * or 'restart': a stop or restart resume whose turn failed for a missing sign-in, with its own text.
+ * Every record is cleared only by a real turn after `since` (workedSince), not by any write: the
+ * runtime writes to the log by itself as it unloads and reloads the session (session.resume,
+ * sessionEnd, session.shutdown), and such writes used to clear a continue nothing had delivered.
+ * log_mtime_ms is kept for records written before `since` existed, which keep the old test.
+ * @param {any} cfg @param {any} log
+ * @param {{ ahpSession: string, sessionDir: string, trimmedAt: string, reason?: string, forced?: boolean, kind?: 'trim' | 'stop' | 'restart', text?: string | null }} o
+ */
+export function recordPendingContinue(cfg, log, { ahpSession, sessionDir, trimmedAt, reason = 'not delivered', forced = false, kind = 'trim', text = null }) {
+  /** @type {any} */
+  const p = { ahp_session: ahpSession, session_dir: sessionDir, trimmed_at: trimmedAt, reason, forced, log_mtime_ms: logMtime(sessionDir), since: new Date().toISOString(), tries: 0, gave_up: false };
+  if (kind !== 'trim') Object.assign(p, { kind, text, tries: 1 });
   writeJsonAtomic(cfg.pendingContinueFile, p);
   const why = reason === 'auth' ? 'failed because the host has no Copilot sign-in' : 'was not delivered';
-  log.warn(`the continue after the trim ${why}; recorded it in ${cfg.pendingContinueFile} for the next runs`);
+  log.warn(`the continue after the ${PENDING_WHAT[kind] ?? 'trim'} ${why}; recorded it in ${cfg.pendingContinueFile} for the next runs`);
   return p;
 }
+
+const PENDING_WHAT = { trim: 'trim', stop: 'unexplained stop', restart: 'host restart' };
 
 export function pendingText(cfg, trimmedAt, forced = false) {
   const rel = path.relative(cfg.repoFolder, cfg.files.handoff).replace(/\\/g, '/');
@@ -736,9 +794,15 @@ export async function maybePendingContinue(cfg, log, io) {
     drop();
     return { state: 'unreadable' };
   }
+  const kind = p.kind === 'stop' || p.kind === 'restart' ? p.kind : 'trim';
+  const what = PENDING_WHAT[kind];
+  const sinceMs = Date.parse(p.since);
   const mtime = logMtime(p.session_dir);
-  if (mtime !== null && mtime !== p.log_mtime_ms) {
-    log.info(`pending continue: the session log has changed since the trim at ${p.trimmed_at} (resumed by hand); ${dryRun ? 'would clear' : 'clearing'} it`);
+  const byHand = Number.isFinite(sinceMs)
+    ? workedSince(path.join(p.session_dir, 'events.jsonl'), sinceMs)
+    : mtime !== null && mtime !== p.log_mtime_ms;
+  if (byHand) {
+    log.info(`pending continue: the session has worked since the continue after the ${what} at ${p.trimmed_at} was owed (resumed by hand); ${dryRun ? 'would clear' : 'clearing'} it`);
     drop();
     return { state: 'cleared' };
   }
@@ -756,7 +820,8 @@ export async function maybePendingContinue(cfg, log, io) {
     if (dryRun) return { state: 'would-give-up', tries };
     writeJsonAtomic(file, { ...p, gave_up: true });
     const why = auth ? 'each failed because the agent host has no Copilot sign-in. Open VS Code, then open the session and' : 'Open the session and';
-    await tell('Agent log trimmed: resume needed', `The automatic continue after the ${p.trimmed_at} trim failed on ${tries} later tries; ${why} send: continue from the latest handoff addendum. See ${cfg.logFile}.`);
+    if (kind === 'trim') await tell('Agent log trimmed: resume needed', `The automatic continue after the ${p.trimmed_at} trim failed on ${tries} later tries; ${why} send: continue from the latest handoff addendum. See ${cfg.logFile}.`);
+    else await tell('Agent not resumed: resume needed', `The automatic continue after the ${what} at ${p.trimmed_at} failed on ${tries} tries; ${why} send: continue. See ${cfg.logFile}.`);
     return { state: 'gave-up-now', tries };
   }
   if (dryRun) {
@@ -765,23 +830,27 @@ export async function maybePendingContinue(cfg, log, io) {
   }
   writeJsonAtomic(file, { ...p, tries: tries + 1, last_try: nowIso() });
   const sentAt = Date.now();
-  const r = await send(p.ahp_session, pendingText(cfg, p.trimmed_at, p.forced === true), p.session_dir);
+  const text = kind !== 'trim' && typeof p.text === 'string' && p.text ? p.text : pendingText(cfg, p.trimmed_at, p.forced === true);
+  const r = await send(p.ahp_session, text, p.session_dir);
   log.info(`pending continue try ${tries + 1}: ${r.ok ? 'ok' : 'failed'}: ${r.detail}`);
+  // A turn started from here is not a hand resume: work is counted only after the new `since`.
+  const since = Number.isFinite(sinceMs) ? { since: new Date().toISOString() } : {};
   if (!r.ok) {
     // A failed attempt can still load the session and write to its log; that is not a hand resume.
-    writeJsonAtomic(file, { ...p, tries: tries + 1, last_try: nowIso(), log_mtime_ms: logMtime(p.session_dir) });
+    writeJsonAtomic(file, { ...p, tries: tries + 1, last_try: nowIso(), log_mtime_ms: logMtime(p.session_dir), ...since });
     return { state: 'failed', tries: tries + 1 };
   }
   const turn = await outcome(p.session_dir, sentAt);
   if (turn.outcome === 'auth') {
     // Taken, but the host still has no sign-in: still owed. The failed turn's own writes are not a hand resume.
-    writeJsonAtomic(file, { ...p, reason: 'auth', tries: tries + 1, last_try: nowIso(), log_mtime_ms: logMtime(p.session_dir) });
+    writeJsonAtomic(file, { ...p, reason: 'auth', tries: tries + 1, last_try: nowIso(), log_mtime_ms: logMtime(p.session_dir), ...since });
     log.warn('pending continue: the turn failed because the host has no Copilot sign-in; will try again next run');
     if (!auth) await tell('Agent log trimmed but not resumed: Copilot sign-in missing', authAdvice(cfg));
     return { state: 'auth', tries: tries + 1 };
   }
   fs.rmSync(file, { force: true });
-  await tell('Agent resumed after its log trim', `The continue after the ${p.trimmed_at} trim went through on a later try. No action needed.`);
+  if (kind === 'trim') await tell('Agent resumed after its log trim', `The continue after the ${p.trimmed_at} trim went through on a later try. No action needed.`);
+  else await tell(`Agent resumed after ${kind === 'stop' ? 'an unexplained stop' : 'a host restart'}`, 'The continue went through once the Copilot sign-in was back. No action needed.');
   return { state: 'resumed', tries: tries + 1 };
 }
 

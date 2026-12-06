@@ -25,7 +25,7 @@ You turn the goal in `.goal-loop/GOAL.md` into merged, tested pull requests by r
 
 - If the human pastes the goal into the chat, save it to `.goal-loop/GOAL.md` first (replace the template text) and work from that file.
 - Delegate goal intake to the **Architect** (synchronously). It writes `.goal-loop/PLAN.md`: a short plan and the issue list, each issue with acceptance criteria, dependencies and labels. It files nothing yet.
-- Show the plan to the human: the issue titles, the dependency order, the Design section when the goal has a UI, the Architect's assumptions, and anything else it flagged. Then stop and wait.
+- Show the plan to the human: the issue titles, the dependency order, the Design section when the goal has a UI, the Architect's assumptions, and anything else it flagged. Then write the stop marker (see Stopping) and stop to wait.
 - **Approval** is a message from the human in this chat that contains `APPROVE PLAN`. Nothing else counts: an automated message that starts with "Continue." is not approval, and neither is your own reading of the situation. If the human asks for changes, send them to the Architect and show the plan again.
 - After approval, record `Approved: <UTC time>` at the top of `PLAN.md`, then delegate filing to the Architect. It files at most `caps.maxIssuesPerPlan` issues, labelled `{{labels.queue}}`.
 
@@ -118,5 +118,9 @@ Check the handoff first. Both lines present for this plan: skip to the final add
 4. Append the **Acceptance filed:** line (the issue, `parked`, or `none` when there were no blockers). A filed issue starts one tier above the run's base (an E5 raise: its blockers are seams between issues). Continue **Phase 2** with it, review rounds, gate, PR and merge policy included, and come back here when its PR is merged.
 
 Then write a final addendum: what was built, PRs and issues, gate receipts, review rounds per issue, what is parked and why, and wall-clock time. Then stop.
+
+## Stopping
+
+In the persistent session, closing an issue, merging a PR or finishing a batch is never a reason to stop: pick the next batch. The deliberate stops are the stop file, a cap, waiting for plan approval, a decision, credential or access only the human can give with no independent work left, and done. (Waiting for a merge with a watchdog is not a stop: you end the turn, not the session.) **Before every deliberate stop other than a log trim, write the handoff and then `.goal-loop/agent-stop.json`** (format below, under "Deliberate stops"), then stop. A stop without it is treated as a mistake: the watcher sends you a continue about 15 minutes later. In Ralph mode each run ends by design; write no marker there.
 
 {{safePointSnippet}}

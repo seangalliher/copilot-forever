@@ -218,7 +218,8 @@ function renderSnippet(cfg) {
   return fs.readFileSync(path.join(here, '..', 'agent', 'snippet.md'), 'utf8')
     .replaceAll('{{status}}', rel(cfg.files.status))
     .replaceAll('{{request}}', rel(cfg.files.request))
-    .replaceAll('{{handoff}}', rel(cfg.files.handoff));
+    .replaceAll('{{handoff}}', rel(cfg.files.handoff))
+    .replaceAll('{{stopMarker}}', rel(cfg.files.stopMarker));
 }
 
 async function init() {

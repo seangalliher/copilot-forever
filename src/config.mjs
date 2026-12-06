@@ -84,6 +84,10 @@ export const DEFAULTS = Object.freeze({
     request: 'logs/trim-request.json',
     history: 'logs/trim-history',
     handoff: 'logs/agent-handoff.md',
+    // The agent writes this before a deliberate stop other than a trim (stop resume, src/stop.mjs).
+    stopMarker: 'logs/agent-stop.json',
+    // Markers are moved here once the session works again after the stop they record.
+    stopHistory: 'logs/stop-history',
   },
   continueText:
     'Continue. Your session log was just trimmed to its latest compaction after you stopped for a log trim. ' +
@@ -123,6 +127,34 @@ export const DEFAULTS = Object.freeze({
     maxRoleSharePct: 40,
     minAgentMinutes: 60,
     checkEveryMinutes: 30,
+  },
+  // Stop resume: continue the agent when it ended the session (task_complete) and neither a trim
+  // request, an owed continue, a recent trim nor the stop marker (files.stopMarker) explains it.
+  // With a marker for that stop, it stays stopped and you are notified once. See src/stop.mjs.
+  stop: {
+    enabled: true,
+    quietMinutes: 15, // after the stop, and the log quiet this long
+    retryMinutes: 20, // between tries
+    maxTries: 2, // continues per stop
+    maxPerDay: 6, // continues across all stops in 24 hours
+    text:
+      'Continue. You ended the session with task_complete at {time}, with no trim request and no stop marker ({marker}). ' +
+      'Finishing an item is not a stop. If you stopped deliberately for a reason your instructions allow (a decision, ' +
+      'credential or access only a person can give, an external blocker you cannot work around, or nothing left to do), ' +
+      'write {marker} with stopped_at (ISO 8601 UTC, ending in Z), reason and needs, then stop again: the watcher then ' +
+      'leaves you stopped and tells the operator. Otherwise pick up the next item and carry on.',
+  },
+  // Restart resume: the host's runtime restarted (an update, a crash) while a turn was running, so no
+  // live runtime holds the session any more and its tool call's result will never arrive. Once the
+  // log has been quiet this long, one continue saying so. See src/stop.mjs.
+  restart: {
+    enabled: true,
+    quietMinutes: 5,
+    maxTries: 3, // continues per lost turn
+    text:
+      "Continue. The agent host's runtime restarted while your turn was running (your last event was at {time}; " +
+      'runtime PID {pids} is gone), so the tool call in progress was lost and its result will never arrive. ' +
+      'Check git state and the output of any work that was running, rerun what was lost if it is still needed, and carry on.',
   },
   notify: true,
   // Refuse to trim when `copilot --version` reports a major version other than these.
@@ -188,7 +220,7 @@ export function validate(cfg) {
   if (cfg.watch.continueTries < 1) p.push('watch.continueTries must be at least 1');
   if (cfg.watch.pendingContinueMaxTries < 1) p.push('watch.pendingContinueMaxTries must be at least 1');
   if (cfg.watch.pendingContinueAuthMaxTries < 1) p.push('watch.pendingContinueAuthMaxTries must be at least 1');
-  for (const k of ['status', 'request', 'history', 'handoff']) if (typeof cfg.files[k] !== 'string' || !cfg.files[k]) p.push(`files.${k} must be a path`);
+  for (const k of ['status', 'request', 'history', 'handoff', 'stopMarker', 'stopHistory']) if (typeof cfg.files[k] !== 'string' || !cfg.files[k]) p.push(`files.${k} must be a path`);
   if (typeof cfg.continueText !== 'string' || !cfg.continueText.trim()) p.push('continueText must be non-empty');
   const r = cfg.resume;
   if (typeof r.enabled !== 'boolean') p.push('resume.enabled must be true or false');
@@ -205,6 +237,14 @@ export function validate(cfg) {
   if (typeof s.text !== 'string' || !s.text.trim()) p.push('stall.text must be non-empty');
   for (const k of ['maxRoleSharePct', 'minAgentMinutes', 'checkEveryMinutes']) if (!isPosInt(cfg.budget?.[k])) p.push(`budget.${k} must be a non-negative integer`);
   if (cfg.budget?.maxRoleSharePct > 100) p.push('budget.maxRoleSharePct must be 100 or less (0 = off)');
+  const sp = cfg.stop;
+  if (typeof sp.enabled !== 'boolean') p.push('stop.enabled must be true or false');
+  for (const k of ['quietMinutes', 'retryMinutes', 'maxTries', 'maxPerDay']) if (!isPosInt(sp[k]) || sp[k] < 1) p.push(`stop.${k} must be a positive integer`);
+  if (typeof sp.text !== 'string' || !sp.text.trim()) p.push('stop.text must be non-empty');
+  const rs = cfg.restart;
+  if (typeof rs.enabled !== 'boolean') p.push('restart.enabled must be true or false');
+  for (const k of ['quietMinutes', 'maxTries']) if (!isPosInt(rs[k]) || rs[k] < 1) p.push(`restart.${k} must be a positive integer`);
+  if (typeof rs.text !== 'string' || !rs.text.trim()) p.push('restart.text must be non-empty');
   if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(cfg.instanceName)) p.push('instanceName may use letters, digits, . _ - (max 64)');
   return p;
 }
@@ -245,6 +285,8 @@ export function resolveConfig(raw, baseDir, file = null) {
   cfg.lockFile = path.join(cfg.stateDir, `watch-${cfg.instanceName}.lock`);
   cfg.resumeStateFile = path.join(cfg.stateDir, `resume-${cfg.instanceName}.json`);
   cfg.stallStateFile = path.join(cfg.stateDir, `stall-${cfg.instanceName}.json`);
+  cfg.stopStateFile = path.join(cfg.stateDir, `stop-${cfg.instanceName}.json`);
+  cfg.restartStateFile = path.join(cfg.stateDir, `restart-${cfg.instanceName}.json`);
   cfg.staleStateFile = path.join(cfg.stateDir, `stale-${cfg.instanceName}.json`);
   cfg.sharedStateFile = path.join(cfg.stateDir, `shared-${cfg.instanceName}.json`);
   cfg.pendingContinueFile = path.join(cfg.stateDir, `pending-continue-${cfg.instanceName}.json`);

@@ -68,14 +68,38 @@ test('a retry sends the pending text and clears the file', async () => {
   assert.equal((await maybePendingContinue(s.cfg, logger(), s.io)).state, 'none');
 });
 
-test('a changed log clears the pending continue without sending', async () => {
+/** A user.message logged now: someone resumed the session by hand. */
+const handTurn = (s) => fs.appendFileSync(s.file, JSON.stringify({ type: 'user.message', data: { content: 'continue' }, id: `hand-${Date.now()}`, timestamp: new Date(Date.now() + 1000).toISOString(), parentId: null }) + '\n');
+
+test('a real turn after the continue was owed clears it without sending', async () => {
   const s = setup('by-hand');
   record(s);
-  fs.appendFileSync(s.file, '{"type":"user.message"}\n');
+  assert.ok(state(s).since, 'the record carries since');
+  handTurn(s);
   const r = await maybePendingContinue(s.cfg, logger(), s.io);
   assert.equal(r.state, 'cleared');
   assert.equal(s.sent.length, 0);
   assert.ok(!fs.existsSync(s.cfg.pendingContinueFile));
+});
+
+test("the runtime's own unload and reload writes do not clear an owed trim continue", async () => {
+  const s = setup('unload');
+  record(s);
+  // session.resume, subagent.selected, session.shutdown, hooks: writes, but no turn.
+  fs.appendFileSync(s.file, continueTurnLines('unknown', Date.now() + 1000));
+  const r = await maybePendingContinue(s.cfg, logger(), s.io);
+  assert.equal(r.state, 'resumed', 'still owed, so it was sent');
+  assert.equal(s.sent.length, 1);
+});
+
+test('a record from before since existed keeps the log-mtime test', async () => {
+  const s = setup('legacy');
+  record(s);
+  const { since, ...legacy } = state(s);
+  fs.writeFileSync(s.cfg.pendingContinueFile, JSON.stringify(legacy));
+  fs.appendFileSync(s.file, '{}\n');
+  assert.equal((await maybePendingContinue(s.cfg, logger(), s.io)).state, 'cleared');
+  assert.equal(s.sent.length, 0);
 });
 
 test('host down: waits without counting a try', async () => {
@@ -107,7 +131,7 @@ test('dry run changes nothing', async () => {
   record(s);
   const before = fs.readFileSync(s.cfg.pendingContinueFile, 'utf8');
   assert.equal((await maybePendingContinue(s.cfg, logger(), { ...s.io, dryRun: true })).state, 'would-send');
-  fs.appendFileSync(s.file, '{}\n');
+  handTurn(s);
   assert.equal((await maybePendingContinue(s.cfg, logger(), { ...s.io, dryRun: true })).state, 'cleared');
   assert.equal(fs.readFileSync(s.cfg.pendingContinueFile, 'utf8'), before, 'file untouched');
   assert.equal(s.sent.length, 0);
