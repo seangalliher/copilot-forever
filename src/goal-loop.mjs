@@ -110,6 +110,8 @@ export function keepAliveConfig(cfg, repo) {
       request: '.goal-loop/trim-request.json',
       history: '.goal-loop/trim-history',
       handoff: '.goal-loop/handoff.md',
+      stopMarker: '.goal-loop/agent-stop.json',
+      stopHistory: '.goal-loop/stop-history',
     },
     continueText: 'Continue. Your session log was just trimmed to its latest compaction after you stopped for a log trim. ' +
       'Check .goal-loop/STOP, then resume from the latest addendum in {handoff}.',
@@ -123,6 +125,7 @@ export function safePointSnippet() {
     .replaceAll('{{status}}', '.goal-loop/session-log-status.json')
     .replaceAll('{{request}}', '.goal-loop/trim-request.json')
     .replaceAll('{{handoff}}', '.goal-loop/handoff.md')
+    .replaceAll('{{stopMarker}}', '.goal-loop/agent-stop.json')
     .trim();
 }
 
@@ -135,6 +138,8 @@ STOP
 session-log-status.json
 trim-request.json
 trim-history/
+agent-stop.json
+stop-history/
 PLAN.approved.json
 ralph/
 `;

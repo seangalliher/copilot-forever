@@ -1,10 +1,10 @@
 // Finding the long-lived session on disk, telling whether it is idle, and version checks.
 import fs from 'node:fs';
 import path from 'node:path';
-import { lineHead, scanBack } from './logtail.mjs';
+import { lineHead, scanBack, tailEvents } from './logtail.mjs';
 import { isDescendant, run } from './proc.mjs';
 import { activeRepoSessions } from './host.mjs';
-import { samePath } from './util.mjs';
+import { parseUtc, readJson, samePath } from './util.mjs';
 
 /** The `cwd:` of a session's workspace.yaml, or null. */
 export function workspaceCwd(dir) {
@@ -46,6 +46,65 @@ export function findSession({ sessionStateDir, repoFolder }, hostPid, table) {
   }
   found.sort((a, b) => b.size - a.size);
   return found[0] ?? null;
+}
+
+/**
+ * The session the status file names, when no live runtime holds it: an orphaned session. Seen on a
+ * real host (2026-11-15): an update restarted the host's runtime while the agent was inside a tool
+ * call. The host kept listening, but the session's lock still named the dead runtime and the new
+ * runtime had not loaded the session, so findSession found nothing and no resume ran. The same
+ * happens, harmlessly, when the runtime unloads the session after it ends with task_complete.
+ * A lock is live when its process exists and started before the lock was written (a later start is
+ * a reused PID); a session with a live lock anywhere, in this host or not, is not orphaned. A log
+ * quiet for over maxQuietHours is not looked at (the status file then names an abandoned session).
+ * An orphaned session is never trimmed (unless cleanShutdownAfterRequest), only resumed.
+ * @param {{ files: { status: string }, sessionStateDir: string, repoFolder: string }} cfg
+ * @param {Map<number, any>} table process table (src/proc.mjs)
+ * @returns {{ id: string, dir: string, runtimePid: null, size: number, orphaned: true, deadPids: number[] } | null}
+ */
+export function findOrphanedSession(cfg, table, { now = Date.now(), maxQuietHours = 24 } = {}) {
+  let id;
+  try { id = readJson(cfg.files.status)?.session_id; } catch { return null; }
+  if (typeof id !== 'string' || !/^[\w.-]+$/.test(id)) return null;
+  const dir = path.join(cfg.sessionStateDir, id);
+  let st;
+  try { st = fs.statSync(path.join(dir, 'events.jsonl')); } catch { return null; }
+  if (now - st.mtimeMs > maxQuietHours * 3600000) return null;
+  const cwd = workspaceCwd(dir);
+  if (!cwd || !samePath(cwd, cfg.repoFolder)) return null;
+  let names = [];
+  try { names = fs.readdirSync(dir); } catch { return null; }
+  const deadPids = [];
+  for (const n of names) {
+    const m = /^inuse\.(\d+)\.lock$/.exec(n);
+    if (!m) continue;
+    const pid = Number(m[1]);
+    const proc = table.get(pid);
+    let written = 0;
+    try { written = fs.statSync(path.join(dir, n)).mtimeMs; } catch { continue; }
+    // Live (or its start time unknown): not orphaned. Same 5 s tolerance as sharedSessions.
+    if (proc && !(proc.start > written + 5000)) return null;
+    deadPids.push(pid);
+  }
+  return { id, dir, runtimePid: null, size: st.size, orphaned: true, deadPids };
+}
+
+/**
+ * Whether an orphaned session may be trimmed: after the agent requests a trim it stops, the host
+ * may unload the session (session.shutdown) and its runtime exit, so no live runtime holds it. Seen
+ * on a real host (2026-11-20): every run refused that trim for 2.5 h. A log whose last event is a
+ * session.shutdown written at or after the request's requested_at is loaded nowhere, so it is safe.
+ * @param {{ id: string, dir: string }} session @param {any} request the parsed request file
+ */
+export function cleanShutdownAfterRequest(session, request) {
+  if (!request || !request.requested_at) return false;
+  if (request.session_id && request.session_id !== session.id) return false;
+  let last;
+  try { last = tailEvents(path.join(session.dir, 'events.jsonl'), { maxEvents: 1 }).at(-1); } catch { return false; }
+  if (last?.type !== 'session.shutdown') return false;
+  const at = Date.parse(last.timestamp);
+  const asked = parseUtc(request.requested_at);
+  return Number.isFinite(at) && Number.isFinite(asked) && at >= asked;
 }
 
 const baseName = (p) => String(p ?? '').split(/[\\/]/).pop().toLowerCase();

@@ -99,6 +99,17 @@ export function readJson(file) {
   return JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
 }
 
+/**
+ * Milliseconds for an ISO 8601 time, read as UTC when it names no zone ("2026-11-27T10:45:00" is
+ * 10:45Z, not local time: a local reading puts the time hours off). NaN when unreadable.
+ */
+export function parseUtc(s) {
+  const v = String(s ?? '').trim();
+  if (!v) return NaN;
+  if (/^\d{4}-\d\d-\d\d$/.test(v) || /(z|[+-]\d\d(:?\d\d)?)$/i.test(v)) return Date.parse(v);
+  return Date.parse(`${v.replace(' ', 'T')}Z`);
+}
+
 export function exists(p) {
   try { fs.statSync(p); return true; } catch { return false; }
 }

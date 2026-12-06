@@ -33,7 +33,7 @@ It does three jobs:
 
 1. **Keeps the session alive when VS Code quits.** It runs the session on a *standalone* VS Code agent host bound to localhost, which the OS starts at logon. VS Code attaches to that host instead of owning it.
 2. **Keeps the session's event log small enough to resume.** At a safe point the agent chooses itself, a watcher stops the host, trims `events.jsonl` to the latest successful compaction (archiving the full log first), restarts the host, and tells the agent to continue over the open [Agent Host Protocol](https://github.com/microsoft/agent-host-protocol).
-3. **Resumes the session when it stops on its own.** When a turn dies on a network error (DNS, connection refused, a timeout, a 5xx from the model API), Copilot retries for a few seconds and then ends the turn, and the session sits idle until someone types. The watcher notices, waits until the model API answers again, and sends a continue. It also continues a session that ended its turn to wait on background work and was never woken. See [Network resume](#network-resume) and [Stall resume](#stall-resume).
+3. **Resumes the session when it stops on its own.** When a turn dies on a network error (DNS, connection refused, a timeout, a 5xx from the model API), Copilot retries for a few seconds and then ends the turn, and the session sits idle until someone types. The watcher notices, waits until the model API answers again, and sends a continue. It also continues a session that ended its turn to wait on background work and was never woken, one that ended the session with no reason recorded, and one whose turn was lost when the host's runtime restarted. See [Network resume](#network-resume), [Stall resume](#stall-resume), [Stop resume](#stop-resume) and [Restart resume](#restart-resume).
 
 > **Status (2026-11-07).** Proven on a real session on Windows: the kit trimmed a goal-loop session's log at a safe point (13 MiB to 0.6 MiB) and resumed it with no one at the keyboard. The goal loop has merged three batches of a real app (six issues, three pull requests, every change reviewed and gated) in a private rehearsal of the [LoopBoard](https://github.com/seangalliher/copilot-forever/blob/main/demo/README.md) demo. Not yet seen live: network resume (tested on a copy of a real failed log, not yet on a live network drop) and stall resume (tested on synthetic logs against a fake host). If either continue fails, the notification asks you to send "continue" by hand, and the session is intact either way. CI runs the tests on Windows, macOS and Ubuntu; real runs so far are on Windows only.
 
@@ -148,6 +148,36 @@ On every run with no trim request, the watcher sends a continue when all of thes
 The message says when the agent stopped and which work it was waiting on, and tells it to check that work's output and to wait in the foreground for anything still running. Each stall gets at most `stall.maxTries` continues, and there are at most `stall.maxPerDay` across all stalls in 24 hours; then one notification asks you to step in. Set `stall.enabled` to `false` to turn it off.
 
 This came from a real run: a DNS failure at 09:34 stopped an orchestrator that then sat idle for more than six hours until a person noticed.
+
+### Stop resume
+
+Network and stall resume treat `task_complete` as a deliberate stop. But an agent can end its session with `task_complete` right after finishing an item, with no reason to stop. On a real standalone host an orchestrator did that at 10:14 and sat idle until 18:23.
+
+So a deliberate stop other than a trim now leaves a marker, `files.stopMarker` (default `logs/agent-stop.json`; the goal loop uses `.goal-loop/agent-stop.json`), as a trim leaves its request:
+
+```json
+{ "stopped_at": "2026-11-27T10:45:00Z", "reason": "needs a product decision", "needs": "choose A or B" }
+```
+
+On every run with no trim request, the watcher looks at the end of the log:
+
+- **When it sends a continue.** The log's last act is `task_complete`, and nothing has worked since. The runtime unloads the session by itself about 30 seconds later, and that unload (a `sessionEnd` hook with reason `user_exit`, then `session.shutdown`) doesn't count as anyone leaving. Nothing explains the stop: no trim request, no owed continue, no trim request archived from 30 minutes before to 5 minutes after the stop, and no marker for this stop. The stop is `stop.quietMinutes` old, and the log has been quiet that long. One continue then says the stop was unexplained, restates which stops are allowed, and asks the agent to write the marker and stop again if it meant to stop. A stop it was right to make costs one turn.
+- **When it leaves the session stopped.** If the marker belongs to this stop, the watcher sends nothing and notifies you once, with the marker's `reason` and `needs`. A marker belongs to a stop in one of two ways. If it was written after the last `task_complete` before it, with no work in between, it was marked after the fact. Otherwise it belongs to the first `task_complete` after it: the agent marking the stop it is about to make. `stopped_at` is read as UTC even without a `Z`. Once the session works after the stop the marker records, the marker moves to `files.stopHistory`.
+
+Each stop gets at most `stop.maxTries` continues, `stop.retryMinutes` apart. There are at most `stop.maxPerDay` continues across all stops in 24 hours. After that, one notification asks you to step in. A continue whose turn fails because the host has no Copilot sign-in is handed to the pending continue, which retries it every run for about a day. Set `stop.enabled` to `false` to turn stop resume off.
+
+The [agent snippet](agent/snippet.md) and the goal-loop Orchestrator both tell the agent to write the marker before any deliberate stop other than a trim.
+
+### Restart resume
+
+A host update or crash can restart the host's runtime while a turn is running. The host keeps listening, but the session's lock (`inuse.<pid>.lock`) still names the dead runtime, and the new runtime hasn't loaded the session. A lookup by live runtime finds nothing, and no resume runs. Seen on a real standalone host: an update restarted the runtime in the middle of a tool call, and the orchestrator sat idle until a person resumed it.
+
+When no session runs under the host, the watcher falls back to the session the status file names. It uses that session when its log was written in the last 24 hours and no lock on it belongs to a live runtime anywhere. A lock is dead when its process is gone, or its PID now belongs to a process started after the lock was written. A session the runtime unloaded cleanly holds no lock at all. Such an *orphaned* session is never trimmed, with one exception (below). It is still resumed:
+
+- If its last turn never ended (no `assistant.turn_end`, no `session.error`) and the log has been quiet `restart.quietMinutes`, one continue says the tool call in progress was lost and its result will never arrive. It sends at most `restart.maxTries` per lost turn, then one notification. On a missing Copilot sign-in the continue is handed to the pending continue.
+- Network, stall and stop resume run on it as usual.
+
+**A trim after a clean shutdown.** After the agent requests a trim and stops, the host can unload the session and its runtime exit, so the session is orphaned. Seen live: every run then refused the trim, and the session sat idle for 2.5 hours. The watcher now trims an orphaned session when its log ends with `session.shutdown` written at or after the request's `requested_at` (and the request names this session, or no session): the session is loaded nowhere, so a trim is safe.
 
 ## Setup
 
@@ -266,6 +296,7 @@ Logs: `~/.copilot-forever/logs/copilot-forever.log` (the kit) and `host-<instanc
 | `watch.turnOutcomeSeconds` | `90` | After each continue the host takes, how long the watcher reads the session log for the turn's first outcome (work started, or an error). `0` checks once. |
 | `watch.pendingContinueAuthMaxTries` | `144` | Retries of an owed continue whose turn failed because the host has no Copilot sign-in (about a day at a 10-minute interval), then one notification. |
 | `files.status` / `request` / `history` / `handoff` | `logs/…` | The files shared with the agent. |
+| `files.stopMarker` / `stopHistory` | `logs/agent-stop.json` / `logs/stop-history` | The stop marker the agent writes before a deliberate stop, and where it is moved once the session works again. |
 | `continueText` | (see example) | The continue message; `{handoff}` is replaced with the handoff path. |
 | `resume.enabled` | `true` | Network resume on or off. |
 | `resume.quietMinutes` / `retryMinutes` / `maxTries` / `maxPerDay` | `15` / `20` / `3` / `8` | How old the error must be, the gap between continues, the continues per error, and the continues across all errors in 24 hours. |
@@ -274,6 +305,12 @@ Logs: `~/.copilot-forever/logs/copilot-forever.log` (the kit) and `host-<instanc
 | `stall.enabled` | `true` | Stall resume on or off. |
 | `stall.quietMinutes` / `maxTries` / `maxPerDay` | `20` / `2` / `24` | The quiet time before a continue (at least the longest watchdog sleep plus 5 minutes), the continues per stall, and the continues across all stalls in 24 hours. |
 | `stall.text` | (see example) | The stall message; `{time}` is when the turn ended and `{work}` the background work it launched. |
+| `stop.enabled` | `true` | Stop resume on or off. |
+| `stop.quietMinutes` / `retryMinutes` / `maxTries` / `maxPerDay` | `15` / `20` / `2` / `6` | How old the stop must be, the gap between continues, the continues per stop, and the continues across all stops in 24 hours. |
+| `stop.text` | (see source) | The stop message; `{time}` is when the agent stopped and `{marker}` the stop marker's path. |
+| `restart.enabled` | `true` | Restart resume on or off. |
+| `restart.quietMinutes` / `maxTries` | `5` / `3` | The quiet time before a continue to a session whose turn was lost, and the continues per lost turn. |
+| `restart.text` | (see source) | The restart message; `{time}` is the last event's time and `{pids}` the dead runtime's PIDs. |
 | `notify` | `true` | Desktop notifications (always logged as well). |
 | `copilot.supportedMajors` / `knownLogVersions` | `[1]` / `[1]` | Version and log-layout gates; see Safety. |
 
