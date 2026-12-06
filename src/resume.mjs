@@ -10,6 +10,7 @@
 import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
+import { tailEvents } from './logtail.mjs';
 import { notIdleReason } from './session.mjs';
 import { readJson, writeJsonAtomic } from './util.mjs';
 
@@ -26,21 +27,8 @@ export function classifyError(message) {
   return NETWORK_PATTERN.test(m) ? 'network' : 'unknown';
 }
 
-/** Parsed events of the last `maxBytes` of a log (a cut first line is dropped). */
-export function tailEvents(file, maxBytes = 1048576) {
-  const fd = fs.openSync(file, 'r');
-  try {
-    const size = fs.fstatSync(fd).size;
-    const len = Math.min(size, maxBytes);
-    const buf = Buffer.alloc(len);
-    fs.readSync(fd, buf, 0, len, size - len);
-    const lines = buf.toString('utf8').split('\n');
-    if (len < size) lines.shift();
-    return lines.flatMap((l) => { try { return l.trim() ? [JSON.parse(l)] : []; } catch { return []; } });
-  } finally {
-    fs.closeSync(fd);
-  }
-}
+/** The last events of a log, bounded per line (src/logtail.mjs). */
+export { tailEvents };
 
 /**
  * Whether the log alone warrants a resume.
@@ -121,8 +109,11 @@ export async function maybeResume(cfg, log, { hostInfo, session, ahpSession, dry
   if (st.gave_up) return { state: 'gave-up' };
   const quietMin = (now - fs.statSync(events).mtimeMs) / 60000;
   if (quietMin < r.quietMinutes) return { state: 'wait', reason: `the log was written ${Math.round(quietMin)} min ago` };
-  const busy = notIdleReason(cfg, hostInfo, session, now);
-  if (busy) { log.info(`network resume: waiting (${busy})`); return { state: 'wait', reason: busy }; }
+  // Not notIdleReason: a turn that dies on an error writes no assistant.turn_end, and the host keeps
+  // listing the session as active, so that check never passes here (seen live: a DNS error left a
+  // session idle 3.7 h with every run logging "waiting"). resumeCandidate already requires that
+  // nothing happened after the error and the log is quiet; the continue itself is refused while
+  // the chat has a turn in progress (src/ahp.mjs).
   if (st.last_try && (now - Date.parse(st.last_try)) / 60000 < r.retryMinutes) return { state: 'wait', reason: 'retry interval' };
   if (st.tries >= r.maxTries || st.recent.length >= r.maxPerDay) {
     const why = st.tries >= r.maxTries ? `${st.tries} tries for error ${c.error.id}` : `${st.recent.length} resumes in 24 hours`;

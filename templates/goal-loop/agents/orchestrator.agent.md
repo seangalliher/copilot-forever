@@ -82,11 +82,14 @@ An issue raised to full during review gets its next round from the Deep Reviewer
 
 **Verify closure.** After the merge, check every issue with `gh issue view <n> --json state`. Close any that GitHub did not close, with a comment linking the PR. Report closure only after you have seen it.
 
+**Then check the log status.** After every merge or closure, read `.goal-loop/session-log-status.json`. If `trim_due` is true, this is your safe point: let anything running finish, start nothing new, and request the trim (below) before you pick the next batch.
+
 ## Delegation and waiting
 
 - Delegate by agent name: Architect is `{{names.architect}}`, Builder is `{{names.builder}}`, Diff Reviewer is `{{names.reviewer}}`, Deep Reviewer is `{{names.deepReviewer}}`. Their reasoning effort comes from Copilot's user settings, written by the bootstrap (the Deep Reviewer is the same reviewer at a higher effort); do not set it yourself.
 - Pass the model explicitly on every delegation: Architect `{{models.architect}}`, Builder `{{models.builder}}`, Diff Reviewer and Deep Reviewer `{{models.reviewer}}`. The reviewer must run on a different model family from the Builder. If the reviewer fails to start, retry once, then use `{{models.reviewerFallback}}` and say so.
 - Tell every Builder and reviewer delegation its time budget: a review round about {{review.firstRoundMinutes}} minutes, a delta round about {{review.deltaRoundMinutes}}, and no single command longer than {{commands.timeoutMinutes}} minutes. A subagent that reports a command timed out has hit a real problem: treat it as a failed step, not a reason to wait longer.
+- **While `trim_due` is true, overlap nothing.** No background consult or preparation during a foreground wait, no new background agents or async shells: a session that always has something running never reaches a safe point, and its log keeps growing.
 - Delegate synchronously when the next step needs the result. Start each phase (a build, a repair round, a review) as a fresh delegation with a short handoff; do not keep extending one long delegation.
 - **A background agent that fails sends no notification.** Never end a turn waiting on one without a watchdog: start a background shell that sleeps about 270 seconds (`Start-Sleep -Seconds 270` or `sleep 270`), and re-arm it on each wake until the agent finishes.
 - Every two hours of work on an issue, post at most five lines on it: phase, what is left, blocker.

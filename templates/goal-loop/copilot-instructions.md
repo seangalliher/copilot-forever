@@ -39,6 +39,11 @@ A command that hangs costs the whole loop its time. The limit is `commands.timeo
 - A failed step is reported as failed, with its output. A skipped step is reported as skipped, with the reason.
 - Never close an issue, mark a box or claim a result you have not verified. Never hide or weaken a test to get green.
 
+## Log trims (the Orchestrator's long-running session)
+
+- Read `.goal-loop/session-log-status.json` at every safe point and **after every merge, PR or issue closure**.
+- **While `trim_due` is true, start no new background or overlapped work**: no background consult or preparation alongside a foreground wait, no new async shells or background agents. Finish what is running, then request the trim at the safe point that follows. The watcher nudges you while a trim is overdue and, far past the threshold, trims without a request once the session is idle.
+
 ## Scope
 
 - Do what the issue asks and no more. Do not refactor neighbouring code, add features or expand the plan on your own.

@@ -8,7 +8,7 @@ You run for days in one session. Its event log grows without limit, and a very l
 
 **Safe point**: a moment when nothing you started is still running: no subagent, background task, terminal command, build, test run or review in flight, and no tool call awaiting an answer. Between work items is the natural place.
 
-At **every safe point**:
+At **every safe point**, and **after every merge, PR or issue closure** (each one is a natural safe point, and the easiest to forget):
 
 1. Read `{{status}}`. It looks like this and is rewritten every few minutes:
    ```json
@@ -24,7 +24,7 @@ At **every safe point**:
    ```
    If the file is missing or `trim_due` is `false`, carry on.
 2. If `trim_due` is `true`:
-   1. Launch nothing new, and let everything you started finish.
+   1. Launch nothing new, and let everything you started finish. **While `trim_due` is true, start no new background or overlapped work** (background agents, async shells, preparation running alongside a wait), even between steps, so that a safe point actually comes.
    2. Append a handoff addendum to `{{handoff}}`: the date and time, what you are working on, the exact next step, open items and anything in flight elsewhere (branches, PRs, issues). Write it so a fresh session could pick up from it alone.
    3. Write `{{request}}`:
       ```json
@@ -39,5 +39,9 @@ At **every safe point**:
 3. You will receive a message starting with **"Continue."** once the trim is done (usually within 15 minutes). Read the latest addendum in `{{handoff}}` and resume from its next step. If that message says the trim did not happen, resume anyway; you will be asked again later.
 4. A message starting **"Continue. Your last turn failed on a network error"** means your previous turn died on a network error and the watcher resumed you once the connection was back. Check where you were (git state, anything you started, the latest addendum in `{{handoff}}`) before you continue.
 5. A message starting **"Continue. You ended your turn at"** means you ended a turn waiting on background work and its completion notification never reached you. Check that work's output now. For anything still running, wait in the foreground (a sync wait, or a read with a timeout) instead of ending your turn again.
+6. A message starting **"Trim due ("** means a trim has been due for hours and you have not requested it. Finish the step in hand, start nothing new, and at the next safe point do step 2. The watcher repeats it every hour or so while the trim stays due, and notifies the operator after about 12 hours.
+7. A message starting **"Continue. Your session log passed"** means the log grew far past the threshold with no request, so the watcher checked for itself that the session was idle and trimmed it anyway (a forced trim). Anything still running was stopped with the host. Read the last addendum in `{{handoff}}`: the watcher wrote it, with the start of your latest compaction summary; your own latest addendum is above it. Check git state and anything you had started, restart what was stopped, then resume.
+
+Every message from the watcher ends with the log's status, for example `Session log: 412.3 MiB, trim threshold 400 MiB, trim_due: true.` When it says `trim_due: true`, act on it as in step 2 even if you have not read `{{status}}`.
 
 Never write `{{request}}` while anything is running, and never edit `{{status}}`.

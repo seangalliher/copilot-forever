@@ -14,7 +14,13 @@
   },
   "trim": {
     "thresholdMiB": 400,
-    "archiveDir": "~/.copilot/session-archive"
+    "archiveDir": "~/.copilot/session-archive",
+    "nudgeAfterMinutes": 120,
+    "nudgeEveryMinutes": 60,
+    "notifyAfterMinutes": 720,
+    "forceAtMiB": null,
+    "forceQuietMinutes": 20,
+    "forceCpuSeconds": 2
   },
   "watch": {
     "intervalMinutes": 10,
@@ -28,7 +34,9 @@
     "staleHostMinutes": 30,
     "pendingContinueMaxTries": 6,
     "turnOutcomeSeconds": 90,
-    "pendingContinueAuthMaxTries": 144
+    "pendingContinueAuthMaxTries": 144,
+    "firstTurnTimeoutSeconds": 480,
+    "slowRunSeconds": 600
   },
   "files": {
     "status": "logs/session-log-status.json",

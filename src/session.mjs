@@ -1,6 +1,7 @@
 // Finding the long-lived session on disk, telling whether it is idle, and version checks.
 import fs from 'node:fs';
 import path from 'node:path';
+import { lineHead, scanBack } from './logtail.mjs';
 import { isDescendant, run } from './proc.mjs';
 import { activeRepoSessions } from './host.mjs';
 import { samePath } from './util.mjs';
@@ -96,41 +97,12 @@ export function sharedSessions({ sessionStateDir }, hostPid, table, hosts = []) 
   return out;
 }
 
-/** Event types of the last complete lines of a file, reading backwards until `want` types are seen. */
+/**
+ * The type of the last assistant.turn_start or assistant.turn_end in a log, or null. Reads only the
+ * first bytes of each line, newest first, at most maxBytes back (src/logtail.mjs).
+ */
 export function lastTurnEvent(file, maxBytes = 64 * 1048576) {
-  const fd = fs.openSync(file, 'r');
-  try {
-    const size = fs.fstatSync(fd).size;
-    let pos = size;
-    let carry = '';
-    const chunk = 1048576;
-    while (pos > 0 && size - pos < maxBytes) {
-      const len = Math.min(chunk, pos);
-      pos -= len;
-      const buf = Buffer.alloc(len);
-      fs.readSync(fd, buf, 0, len, pos);
-      const text = buf.toString('utf8') + carry;
-      const lines = text.split('\n');
-      carry = pos > 0 ? lines.shift() : '';
-      for (let i = lines.length - 1; i >= 0; i--) {
-        const l = lines[i];
-        if (!l.includes('assistant.turn_')) continue;
-        try {
-          const t = JSON.parse(l).type;
-          if (t === 'assistant.turn_end' || t === 'assistant.turn_start') return t;
-        } catch { /* partial line */ }
-      }
-    }
-    if (carry) {
-      try {
-        const t = JSON.parse(carry).type;
-        if (t === 'assistant.turn_end' || t === 'assistant.turn_start') return t;
-      } catch { /* ignore */ }
-    }
-    return null;
-  } finally {
-    fs.closeSync(fd);
-  }
+  return scanBack(file, maxBytes, (_fd, _r, type) => (type === 'assistant.turn_end' || type === 'assistant.turn_start' ? type : undefined)) ?? null;
 }
 
 /**
@@ -169,27 +141,11 @@ export function staleHostStatus(cfg, hostInfo, session, now = Date.now()) {
 
 /** Whether the last turn (from its `assistant.turn_start` to the end of the log) called `ask_user`. */
 export function lastTurnAsked(file, maxBytes = 4 * 1048576) {
-  const size = fs.statSync(file).size;
-  const len = Math.min(size, maxBytes);
-  const fd = fs.openSync(file, 'r');
-  let text;
-  try {
-    const buf = Buffer.alloc(len);
-    fs.readSync(fd, buf, 0, len, size - len);
-    text = buf.toString('utf8');
-  } finally {
-    fs.closeSync(fd);
-  }
-  const lines = text.split('\n');
-  for (let i = lines.length - 1; i >= 0; i--) {
-    const l = lines[i];
-    if (!l.includes('assistant.turn_start') && !l.includes('ask_user')) continue;
-    let e;
-    try { e = JSON.parse(l); } catch { continue; }
-    if (e.type === 'assistant.turn_start') return false;
-    if (e.type === 'tool.execution_start' && e.data?.toolName === 'ask_user') return true;
-  }
-  return false;
+  return scanBack(file, maxBytes, (fd, r, type) => {
+    if (type === 'assistant.turn_start') return false;
+    if (type === 'tool.execution_start' && /"toolName"\s*:\s*"ask_user"/.test(lineHead(fd, r))) return true;
+    return undefined;
+  }) ?? false;
 }
 
 const semver = (s) => {

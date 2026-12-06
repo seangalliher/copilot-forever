@@ -5,6 +5,32 @@ import net from 'node:net';
 import { isWindows, sleep, sys32 } from './util.mjs';
 
 /**
+ * Options for every child process this kit starts: always windowsHide, so no console window
+ * appears on Windows (the scheduled watcher runs on the operator's desktop, and a visible window per
+ * helper was seen there with the same design). Exported for tests.
+ * @template {Record<string, any>} T @param {T} o @returns {T & { windowsHide: true }}
+ */
+export function childOptions(o) {
+  return { ...o, windowsHide: /** @type {true} */ (true) };
+}
+
+/** @type {Set<(h: { label: string, code: number|null, ms: number, hidden: boolean }) => void>} */
+const runListeners = new Set();
+
+/** Call fn after each `run` finishes (the watcher logs what it ran). Returns a function that stops it. */
+export function onRun(fn) {
+  runListeners.add(fn);
+  return () => { runListeners.delete(fn); };
+}
+
+/** A short, secret-free name for a helper: the program and up to two short plain arguments. */
+export function helperLabel(cmd, args) {
+  const prog = String(cmd).split(/[\\/]/).pop();
+  const plain = args.filter((a) => /^[\w.:-]{1,24}$/.test(a) && !a.startsWith('-') && !/^\d+$/.test(a)).slice(0, 2);
+  return [prog, ...plain].join(' ');
+}
+
+/**
  * Run a command and collect its output. Never throws for a non-zero exit.
  * On Windows a `.cmd`/`.bat` file (e.g. VS Code's `code.cmd`) runs through cmd.exe.
  * @param {string} cmd
@@ -14,10 +40,13 @@ import { isWindows, sleep, sys32 } from './util.mjs';
  */
 export function run(cmd, args = [], { timeoutMs = 60000, env = undefined, cwd = undefined, input = undefined } = {}) {
   const [file, fileArgs, opts] = winWrap(cmd, args);
+  const options = childOptions({ timeout: timeoutMs, env, cwd, maxBuffer: 64 * 1048576, ...opts });
+  const t0 = Date.now();
   return new Promise((resolve) => {
-    const child = execFile(file, fileArgs, { timeout: timeoutMs, env, cwd, windowsHide: true, maxBuffer: 64 * 1048576, ...opts },
+    const child = execFile(file, fileArgs, options,
       (error, stdout, stderr) => {
         const code = error ? (typeof error.code === 'number' ? error.code : null) : 0;
+        for (const fn of runListeners) fn({ label: helperLabel(cmd, args), code, ms: Date.now() - t0, hidden: options.windowsHide === true });
         resolve({ code, stdout: String(stdout), stderr: String(stderr), error: error && code === null ? error : undefined });
       });
     if (input !== undefined) child.stdin.end(input);
@@ -72,26 +101,56 @@ export function etimeSeconds(v) {
   return ((Number(m[1] ?? 0) * 24 + Number(m[2] ?? 0)) * 60 + Number(m[3])) * 60 + Number(m[4]);
 }
 
+/** Seconds in a `ps -o time` value: `[dd-][hh:]mm:ss[.ff]` (Linux and macOS). NaN if it does not parse. */
+export function cpuTimeSeconds(v) {
+  const m = /^\s*(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+(?:\.\d+)?)\s*$/.exec(String(v));
+  if (!m) return NaN;
+  return ((Number(m[1] ?? 0) * 24 + Number(m[2] ?? 0)) * 60 + Number(m[3])) * 60 + Number(m[4]);
+}
+
+const baseName = (p) => String(p ?? '').split(/[\\/]/).pop() ?? '';
+
 /**
- * Snapshot of all processes: Map pid -> { ppid, exe, start }. `start` is the start time in ms
- * (NaN if unknown); `exe` may be empty, e.g. for another user's process.
+ * A process's executable on macOS and Linux. On Linux `ps -o comm` is the main thread's name, which
+ * a program can change: Node 24 calls its main thread "MainThread" (seen in CI), so a busy `node`
+ * was reported as "MainThread". The /proc/<pid>/exe link names the executable itself; `comm` stays
+ * the fallback (another user's process, or no /proc). On macOS `comm` is already the executable's path.
+ * @param {number} pid @param {string} comm @param {string} [platform]
+ */
+export function executablePath(pid, comm, platform = process.platform) {
+  if (platform !== 'linux') return comm;
+  try {
+    return fs.readlinkSync(`/proc/${pid}/exe`).replace(/ \(deleted\)$/, '');
+  } catch {
+    return comm;
+  }
+}
+
+/**
+ * Snapshot of all processes: Map pid -> { ppid, exe, name, start, cpu }. `start` is the start
+ * time in ms (NaN if unknown); `exe` may be empty, e.g. for another user's process; `name` is the
+ * executable's file name; `cpu` is the CPU time used so far, in seconds (NaN if unknown).
  * Windows: one CIM query through PowerShell. macOS/Linux: `ps`.
  */
 export async function processTable() {
   const table = new Map();
   if (isWindows) {
-    const ps = 'Get-CimInstance Win32_Process | ForEach-Object { "{0}`t{1}`t{2}`t{3}" -f $_.ProcessId, $_.ParentProcessId, $_.ExecutablePath, $(if ($_.CreationDate) { $_.CreationDate.ToUniversalTime().ToString("o") }) }';
+    const ps = 'Get-CimInstance Win32_Process | ForEach-Object { "{0}`t{1}`t{2}`t{3}`t{4}`t{5}" -f $_.ProcessId, $_.ParentProcessId, $_.ExecutablePath, $(if ($_.CreationDate) { $_.CreationDate.ToUniversalTime().ToString("o") }), $_.Name, ([uint64]$_.KernelModeTime + [uint64]$_.UserModeTime) }';
     const r = await run(sys32('WindowsPowerShell\\v1.0\\powershell.exe'), ['-NoProfile', '-NonInteractive', '-Command', ps], { timeoutMs: 60000 });
     for (const line of r.stdout.split(/\r?\n/)) {
-      const [pid, ppid, exe, start] = line.split('\t');
-      if (/^\d+$/.test(pid ?? '')) table.set(Number(pid), { ppid: Number(ppid), exe: exe || '', start: start ? Date.parse(start) : NaN });
+      const [pid, ppid, exe, start, name, cpu] = line.split('\t');
+      if (!/^\d+$/.test(pid ?? '')) continue;
+      // KernelModeTime and UserModeTime are in 100 ns units.
+      table.set(Number(pid), { ppid: Number(ppid), exe: exe || '', name: name || baseName(exe), start: start ? Date.parse(start) : NaN, cpu: /^\d+$/.test(cpu ?? '') ? Number(cpu) / 1e7 : NaN });
     }
   } else {
     const now = Date.now();
-    const r = await run('ps', ['-A', '-o', 'pid=', '-o', 'ppid=', '-o', 'etime=', '-o', 'comm='], { timeoutMs: 30000 });
+    const r = await run('ps', ['-A', '-o', 'pid=', '-o', 'ppid=', '-o', 'etime=', '-o', 'time=', '-o', 'comm='], { timeoutMs: 30000 });
     for (const line of r.stdout.split('\n')) {
-      const m = /^\s*(\d+)\s+(\d+)\s+(\S+)\s+(.*)$/.exec(line);
-      if (m) table.set(Number(m[1]), { ppid: Number(m[2]), exe: m[4].trim(), start: now - etimeSeconds(m[3]) * 1000 });
+      const m = /^\s*(\d+)\s+(\d+)\s+(\S+)\s+(\S+)\s+(.*)$/.exec(line);
+      if (!m) continue;
+      const exe = executablePath(Number(m[1]), m[5].trim());
+      table.set(Number(m[1]), { ppid: Number(m[2]), exe, name: baseName(exe), start: now - etimeSeconds(m[3]) * 1000, cpu: cpuTimeSeconds(m[4]) });
     }
   }
   return table;
@@ -165,14 +224,13 @@ export async function isListening(port, timeoutMs = 1500) {
 /** Start a detached background process whose output goes to `logFd`. Returns its PID. */
 export function spawnDetached(cmd, args, { env, cwd, logFd }) {
   const [file, fileArgs, opts] = winWrap(cmd, args);
-  const child = spawn(file, fileArgs, {
+  const child = spawn(file, fileArgs, childOptions({
     detached: true,
-    windowsHide: true,
     stdio: ['ignore', logFd ?? 'ignore', logFd ?? 'ignore'],
     env,
     cwd,
     ...opts,
-  });
+  }));
   child.unref();
   return child.pid;
 }

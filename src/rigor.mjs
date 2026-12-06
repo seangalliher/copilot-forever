@@ -1,7 +1,8 @@
 // Rigor: how much process the goal loop spends on each issue. A profile, picked once per
 // repository from what is in it, sets the starting tier and the agents' settings; the
 // Orchestrator raises an issue's tier on evidence (see the Rigor section of orchestrator.agent.md).
-import { execFileSync } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
+import { childOptions } from './proc.mjs';
 import path from 'node:path';
 
 export const PROFILES = ['app', 'service', 'system'];
@@ -77,8 +78,8 @@ const label = (k) => ({ codeFiles: 'code files', testFiles: 'test files', packag
 export function detectProfile(repo) {
   let files = [];
   try {
-    files = execFileSync('git', ['-C', path.resolve(repo), 'ls-files', '-z'], { encoding: 'utf8', maxBuffer: 256 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'] })
-      .split('\0').filter(Boolean);
+    const r = spawnSync('git', ['-C', path.resolve(repo), 'ls-files', '-z'], childOptions({ encoding: 'utf8', maxBuffer: 256 * 1024 * 1024, stdio: ['ignore', 'pipe', 'ignore'] }));
+    if (r.status === 0) files = String(r.stdout).split('\0').filter(Boolean);
   } catch { /* not a repository yet, or no commits: a new project */ }
   const signals = repoSignals(files);
   return { ...profileFor(signals), signals };
