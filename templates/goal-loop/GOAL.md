@@ -11,6 +11,12 @@ One paragraph: what it is, who uses it, what they can do with it.
 
 - Observable outcomes, each one checkable ("a user can …", "`<command>` prints …").
 
+## Look and feel (if it has a user interface)
+
+- The bar: what a user today would call current and well made, not just working. Name a reference if you have one ("like Linear", "like GitHub's issue board").
+- Anything fixed: a component library or styling system, brand colours, a font, dark mode.
+- The Architect turns this into the plan's Design section (tokens and patterns), and every UI change is reviewed on screenshots against it.
+
 ## Constraints
 
 - Stack or libraries to use or avoid, platforms, performance, accessibility, licensing.

@@ -47,11 +47,12 @@ test('ralph: plan, human approval, file issues, one batch per run until the queu
     r = await ralphLoop({ repo, log: logger() });
     assert.equal(r.exitCode, 0);
     assert.match(r.stop, /queue done: every goal-loop issue is closed/);
-    assert.equal(r.iterations, 4, 'file + 3 batches');
+    assert.equal(r.iterations, 5, 'file + 3 batches + the acceptance review');
     assert.ok(st().issues.every((i) => i.state === 'CLOSED'));
 
     const log = runs();
-    assert.deepEqual(log.map((e) => e.phase), ['plan', 'file', 'batch', 'batch', 'batch']);
+    assert.deepEqual(log.map((e) => e.phase), ['plan', 'file', 'batch', 'batch', 'batch', 'acceptance']);
+    assert.ok(log[5].progress, 'recording the acceptance review is progress');
     assert.deepEqual(log[2].issuesTouched, [1]);
     assert.deepEqual(log[2].prsTouched, [101]);
     assert.ok(log.every((e) => e.exitCode === 0 && e.progress && e.startedAt && e.endedAt));
@@ -131,9 +132,44 @@ test('ralph: parked issues end the queue instead of looping on them', () => {
       { number: 1, state: 'CLOSED', labels: [{ name: 'goal-loop' }] },
       { number: 2, state: 'OPEN', labels: [{ name: 'goal-loop' }, { name: 'goal-loop:needs-human' }] },
     ];
+    fs.mkdirSync(path.join(repo, '.goal-loop'), { recursive: true });
+    fs.writeFileSync(path.join(repo, '.goal-loop', 'PLAN.md'), 'Approved: 2026-11-16 04:13Z\n\n# Plan\n');
+    const handoff = path.join(repo, '.goal-loop', 'handoff.md');
+    fs.writeFileSync(handoff, '# Handoff\n\n- **Acceptance review:** plan approved <time>; <n> blockers; <n> follow-ups; on <commit>, or not yet\n- **Acceptance filed:** plan approved <time>; <issue #<n> | parked | none>, or not yet\n');
+    assert.equal(nextPhase(cfg, repo, { issues, prs: [] }).phase, 'acceptance', 'the template lines do not count');
+    fs.writeFileSync(path.join(repo, '.goal-loop', 'PLAN.md'), '# Plan\n');
+    const unkeyed = nextPhase(cfg, repo, { issues, prs: [] });
+    assert.equal(unkeyed.phase, 'stop', 'no Approved line: stop instead of reviewing again and again');
+    assert.match(unkeyed.reason, /no `Approved: <time>` line/);
+    fs.writeFileSync(path.join(repo, '.goal-loop', 'PLAN.md'), '**Approved:** 2026-11-16 04:13Z\n\n# Plan\n');
+    fs.appendFileSync(handoff, '\n- **Acceptance review:** plan approved 2026-11-01 09:00Z; 0 blockers; 0 follow-ups; on old\n- **Acceptance filed:** plan approved 2026-11-01 09:00Z; none\n');
+    assert.equal(nextPhase(cfg, repo, { issues, prs: [] }).phase, 'acceptance', 'an earlier plan\'s review does not count');
+    fs.appendFileSync(handoff, '\n- **Acceptance review:** plan approved 2026-11-16 04:13Z; 1 blockers; 0 follow-ups; on abc\n  - blocker: x\n');
+    assert.equal(nextPhase(cfg, repo, { issues, prs: [] }).phase, 'acceptance', 'reviewed but not filed: the next run files from the record');
+    const waiting = nextPhase(cfg, repo, { issues, prs: [{ number: 7, state: 'OPEN', headRefName: 'goal-loop/batch-1' }] });
+    assert.equal(waiting.phase, 'stop');
+    assert.match(waiting.reason, /#7 not merged yet/);
+    fs.appendFileSync(handoff, '- **Acceptance filed:** plan approved 2026-11-16 04:13Z; parked\n');
     const n = nextPhase(cfg, repo, { issues, prs: [] });
     assert.equal(n.phase, 'stop');
     assert.match(n.reason, /1 issue\(s\) parked/);
+  } finally { rm(repo); }
+});
+
+test('ralph: acceptance blockers become one issue, worked as a batch, and the review runs once', async () => {
+  const issues = [{ number: 1, state: 'CLOSED', labels: [{ name: 'goal-loop' }], updatedAt: 't0' }];
+  const { repo, st, setState, runs } = setup({ state: { issues, acceptanceBlockers: 2 } });
+  try {
+    fs.writeFileSync(path.join(repo, '.goal-loop', 'PLAN.md'), 'Approved: 2026-11-16 04:13Z\n\n# Plan\n');
+    approvePlan(repo, logger());
+    setState({ acceptanceCrash: true });
+    const r = await ralphLoop({ repo, log: logger() });
+    assert.equal(r.exitCode, 0);
+    assert.deepEqual(runs().map((e) => e.phase), ['acceptance', 'acceptance', 'batch'], 'a run that dies after the record files from it next time');
+    assert.equal(st().acceptanceReviews, 1, 'the review itself ran once');
+    assert.match(r.stop, /queue done: every goal-loop issue is closed/);
+    assert.equal(st().issues.find((i) => i.number === 2).state, 'CLOSED');
+    assert.match(promptText(resolveGoalLoopConfig({}), 'acceptance', 1), /Deep Reviewer[\s\S]*Do not build anything in this run/);
   } finally { rm(repo); }
 });
 

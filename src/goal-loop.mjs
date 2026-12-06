@@ -3,9 +3,11 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { NPX_REFUSAL } from './install.mjs';
 import { run } from './proc.mjs';
+import { BASE_TIER, detectProfile, PRESETS, PROFILES, presetPaths } from './rigor.mjs';
 import { codeOnPathHint, exists, inNpxCache, Refusal, samePath } from './util.mjs';
 
 export const KIT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -14,8 +16,8 @@ const EXAMPLE = path.join(TEMPLATES, 'goal-loop.config.example.json');
 export const MERGE_POLICIES = ['human', 'agent-after-green'];
 /** Reasoning effort levels Copilot accepts, plus 'inherit' (use the parent session's). */
 export const EFFORT_LEVELS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'inherit'];
-export const ROLES = ['orchestrator', 'architect', 'builder', 'reviewer'];
-const ROLE_TITLES = { orchestrator: 'Orchestrator', architect: 'Architect', builder: 'Builder', reviewer: 'Diff Reviewer' };
+export const ROLES = ['orchestrator', 'architect', 'builder', 'reviewer', 'deepReviewer'];
+const ROLE_TITLES = { orchestrator: 'Orchestrator', architect: 'Architect', builder: 'Builder', reviewer: 'Diff Reviewer', deepReviewer: 'Deep Reviewer' };
 
 /** The agents' display names: the prefix plus the role, e.g. "Goal Builder". */
 export function agentNames(cfg) {
@@ -45,10 +47,36 @@ export function defaultGoalLoopConfig() {
   return JSON.parse(fs.readFileSync(EXAMPLE, 'utf8'));
 }
 
-/** Merge a user config over the defaults and validate it. */
-export function resolveGoalLoopConfig(raw = {}, { allowSameFamily = false } = {}) {
-  const cfg = merge(defaultGoalLoopConfig(), raw);
+/** A deep copy of obj without the dotted paths given. */
+function without(obj, paths) {
+  const out = structuredClone(obj ?? {});
+  for (const dotted of paths) {
+    const keys = dotted.split('.');
+    const parent = keys.slice(0, -1).reduce((o, k) => (o && typeof o === 'object' ? o[k] : undefined), out);
+    if (parent && typeof parent === 'object') delete parent[keys.at(-1)];
+  }
+  return out;
+}
+
+/**
+ * Merge a user config over the defaults and validate it. The rigor profile's preset sits between
+ * the two: defaults, then the preset, then the user's values. rigor.profile "auto" (or none) takes
+ * `detected` (setup detects it from the repository), else "service". `profile` (setup --profile)
+ * switches the profile and resets every value a preset sets, so the new preset applies in full.
+ * @param {any} [raw]
+ * @param {{ allowSameFamily?: boolean, detected?: string, profile?: string }} [options]
+ */
+export function resolveGoalLoopConfig(raw = {}, { allowSameFamily = false, detected, profile: override } = {}) {
   const p = [];
+  const asked = override ?? raw?.rigor?.profile ?? 'auto';
+  let profile = asked === 'auto' ? (detected ?? 'service') : asked;
+  if (!PROFILES.includes(profile)) {
+    p.push(`rigor.profile must be one of auto, ${PROFILES.join(', ')}`);
+    profile = 'service';
+  }
+  const cfg = merge(merge(defaultGoalLoopConfig(), PRESETS[profile]), override ? without(raw, presetPaths()) : raw);
+  cfg.rigor = { ...cfg.rigor, profile };
+  if (!Number.isInteger(cfg.rigor.escalateBaseAfter) || cfg.rigor.escalateBaseAfter < 1) p.push('rigor.escalateBaseAfter must be a positive integer');
   for (const role of ['orchestrator', 'architect', 'builder', 'reviewer']) {
     if (typeof cfg.models[role] !== 'string' || !cfg.models[role].trim()) p.push(`models.${role} must be a model id`);
   }
@@ -64,6 +92,16 @@ export function resolveGoalLoopConfig(raw = {}, { allowSameFamily = false } = {}
   const prefix = cfg.agents?.namePrefix;
   if (typeof prefix !== 'string' || !/^[A-Za-z0-9 ._-]{0,30}$/.test(prefix)) p.push('agents.namePrefix must be up to 30 letters, digits, spaces, dots, dashes or underscores (it can be empty)');
   if (typeof cfg.gate.command !== 'string' || !cfg.gate.command.trim()) p.push('gate.command must be the repository\'s full test command');
+  for (const k of ['firstRoundMinutes', 'deltaRoundMinutes']) if (!Number.isInteger(cfg.review?.[k]) || cfg.review[k] < 1) p.push(`review.${k} must be a positive integer`);
+  if (!Number.isInteger(cfg.commands?.timeoutMinutes) || cfg.commands.timeoutMinutes < 1) p.push('commands.timeoutMinutes must be a positive integer');
+  const bp = cfg.buildPrompts;
+  for (const k of ['maxPerRun', 'maxBytes', 'minutes']) if (!Number.isInteger(bp?.[k]) || bp[k] < 0) p.push(`buildPrompts.${k} must be a non-negative integer`);
+  if (bp?.maxBytes > 16384) p.push('buildPrompts.maxBytes must be 16384 or less: a build prompt settles one open point, it does not specify the code');
+  if (bp && (bp.maxBytes < 512 || bp.minutes < 1)) p.push('buildPrompts.maxBytes must be at least 512 and buildPrompts.minutes at least 1 (set maxPerRun to 0 to allow none)');
+  const vis = cfg.visual;
+  for (const k of ['buildCommand', 'serveCommand', 'url', 'setup']) if (typeof vis?.[k] !== 'string') p.push(`visual.${k} must be a string (it can be empty)`);
+  if (vis?.serveCommand && !/^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?\//.test(vis.url ?? '')) p.push('visual.url must be a local http URL (http://localhost:<port>/...) when visual.serveCommand is set');
+  if (!Number.isInteger(vis?.timeoutSeconds) || vis.timeoutSeconds < 10) p.push('visual.timeoutSeconds must be an integer of at least 10');
   for (const [k, v] of Object.entries(cfg.caps)) if (!Number.isInteger(v) || v < 1) p.push(`caps.${k} must be a positive integer`);
   if (cfg.caps.maxBatchSize > 3) p.push('caps.maxBatchSize must be 3 or less');
   if (cfg.caps.maxReviewRounds > 5) p.push('caps.maxReviewRounds must be 5 or less');
@@ -84,6 +122,20 @@ export function resolveGoalLoopConfig(raw = {}, { allowSameFamily = false } = {}
   for (const k of ['denyTools', 'extraArgs']) if (!Array.isArray(r[k]) || !r[k].every((x) => typeof x === 'string')) p.push(`ralph.${k} must be an array of strings`);
   if (p.length) throw new Refusal(`invalid goal-loop config:\n  - ${p.join('\n  - ')}`, 2);
   return cfg;
+}
+
+/**
+ * The config as written to .goal-loop/config.json: every value a preset controls is left out where
+ * it equals what the active profile gives, so the profile keeps applying (a hand-edited
+ * rigor.profile, or a later kit release's preset). A value that differs is yours, and stays.
+ */
+export function configForFile(cfg) {
+  const base = merge(defaultGoalLoopConfig(), PRESETS[cfg.rigor.profile]);
+  const at = (o, keys) => keys.reduce((x, k) => (x && typeof x === 'object' ? x[k] : undefined), o);
+  const same = presetPaths().filter((p) => at(cfg, p.split('.')) === at(base, p.split('.')));
+  const out = without(cfg, same);
+  for (const top of new Set(same.map((p) => p.split('.')[0]))) if (out[top] && !Object.keys(out[top]).length) delete out[top];
+  return out;
 }
 
 /** Replace {{a.b}} placeholders; unknown placeholders are an error. */
@@ -129,11 +181,18 @@ export function safePointSnippet() {
     .trim();
 }
 
+/** What each reviewer agent is for. The Orchestrator picks one for round 1 by the change's risk. */
+const REVIEWER_SCOPE = {
+  reviewer: 'You are the everyday reviewer: round 1 of an ordinary change, and every delta round.',
+  deepReviewer: 'You are the deep reviewer, run at a higher reasoning effort for round 1 of a risky change: security or privacy, untrusted input, stored data (formats, migrations, deletion), an interface or contract other code or issues depend on, or CI and deploy configuration. Spend the extra effort on that risk.',
+};
+
 export const GITIGNORE = `# goal-loop: machine-local loop state (not part of the project)
 handoff.md
 PLAN.md
 prompts/
 receipts/
+shots/
 STOP
 session-log-status.json
 trim-request.json
@@ -149,18 +208,23 @@ ralph/
  * @returns {Array<{ rel: string, content: string, alt?: string, note?: string, keep?: boolean, ownMarker?: string }>}
  */
 export function plannedFiles(cfg, repo) {
-  const vars = { ...cfg, labels: cfg.github.labels, names: agentNames(cfg), safePointSnippet: safePointSnippet() };
+  const names = agentNames(cfg);
+  const vars = { ...cfg, labels: cfg.github.labels, names, rigorBase: BASE_TIER[cfg.rigor.profile], acceptanceMinutes: 2 * cfg.review.firstRoundMinutes, safePointSnippet: safePointSnippet() };
   const t = (p) => fs.readFileSync(path.join(TEMPLATES, p), 'utf8');
+  // One reviewer template, two agents: the same model at two effort levels (effort is keyed by agent name).
+  const reviewer = (self) => render(t('agents/diff-reviewer.agent.md'), { ...vars, self });
   return [
     { rel: '.github/agents/orchestrator.agent.md', content: render(t('agents/orchestrator.agent.md'), vars) },
     { rel: '.github/agents/architect.agent.md', content: render(t('agents/architect.agent.md'), vars) },
     { rel: '.github/agents/builder.agent.md', content: render(t('agents/builder.agent.md'), vars) },
-    { rel: '.github/agents/diff-reviewer.agent.md', content: render(t('agents/diff-reviewer.agent.md'), vars) },
+    { rel: '.github/agents/diff-reviewer.agent.md', content: reviewer({ name: names.reviewer, scope: REVIEWER_SCOPE.reviewer }) },
+    { rel: '.github/agents/deep-reviewer.agent.md', content: reviewer({ name: names.deepReviewer, scope: REVIEWER_SCOPE.deepReviewer }) },
     // An existing copilot-instructions.md is the project's own: never overwritten without --force.
     { rel: '.github/copilot-instructions.md', content: t('copilot-instructions.md'), alt: '.goal-loop/copilot-instructions.goal-loop.md',
       note: 'merge it into your existing .github/copilot-instructions.md', ownMarker: '# Standing orders' },
-    { rel: '.goal-loop/config.json', content: JSON.stringify(cfg, null, 2) + '\n' },
+    { rel: '.goal-loop/config.json', content: JSON.stringify(configForFile(cfg), null, 2) + '\n' },
     { rel: '.goal-loop/gate.mjs', content: t('gate.mjs') },
+    { rel: '.goal-loop/screenshots.mjs', content: t('screenshots.mjs') },
     { rel: '.goal-loop/handoff.md', content: t('handoff.md') },
     { rel: '.goal-loop/GOAL.md', content: t('GOAL.md'), keep: true },
     { rel: '.goal-loop/.gitignore', content: GITIGNORE },
@@ -223,7 +287,33 @@ export async function checkPrerequisites(log) {
   return missing;
 }
 
-const AGENT_FILES = { architect: 'architect', builder: 'builder', reviewer: 'diff-reviewer' };
+const AGENT_FILES = { architect: 'architect', builder: 'builder', reviewer: 'diff-reviewer', deepReviewer: 'deep-reviewer' };
+
+/** The profile a rendered Orchestrator agent file names, or null (no file, or rendered before rigor profiles). */
+export function renderedProfile(file) {
+  try { return /This repository's profile is \*\*`([a-z]+)`\*\*/.exec(fs.readFileSync(file, 'utf8'))?.[1] ?? null; } catch { return null; }
+}
+
+/**
+ * Without --force, existing files are kept, so a changed config (a new profile, --config values,
+ * keys a newer kit adds) would reach the log and Copilot's effort settings but not the repository.
+ * Refuse instead. The config is compared as data, so line endings do not count. Agent files
+ * rendered for another profile than the config names (a hand edit) are refused too.
+ */
+function refuseHalfAppliedProfile(repo, cfg, flag) {
+  const file = path.join(repo, '.goal-loop', 'config.json');
+  let onDisk;
+  try { onDisk = exists(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : undefined; } catch { onDisk = null; }
+  if (onDisk !== undefined && !isDeepStrictEqual(onDisk, JSON.parse(JSON.stringify(configForFile(cfg))))) {
+    throw new Refusal(`${flag ? `--profile ${flag}` : 'this setup'} would change the existing .goal-loop/config.json: add --force to apply it (your other settings stay)`, 2);
+  }
+  // An Orchestrator rendered before rigor profiles names none: that is a mismatch too.
+  const orch = path.join(repo, '.github', 'agents', 'orchestrator.agent.md');
+  const agents = renderedProfile(orch);
+  if (exists(orch) && agents !== cfg.rigor.profile) {
+    throw new Refusal(`the config's profile is ${cfg.rigor.profile}, but the agents in .github/agents were rendered for ${agents ?? 'no profile (an earlier kit)'}: add --force to re-render them`, 2);
+  }
+}
 
 /** The `name:` in an agent file's frontmatter, or null (no file, no frontmatter, or no name). */
 export function agentFileName(file) {
@@ -259,14 +349,14 @@ export function copilotSettingsFile(env = process.env) {
 
 /**
  * Set the subagents' reasoning effort in Copilot's user settings:
- * subagents.agents.<agent name>.effortLevel for the Architect, Builder and Diff Reviewer.
+ * subagents.agents.<agent name>.effortLevel for the Architect, Builder, Diff Reviewer and Deep Reviewer.
  * The Orchestrator is the main session: its effort is the chat's model picker (persistent mode)
  * or --reasoning-effort (Ralph mode). Only the kit's own agent names are touched; the file as it
  * was before the kit first changed it is kept as settings.json.bak-copilot-forever. 'inherit'
  * removes the kit's entry. A file that is not valid JSON, or whose subagents setting is not an
  * object, is left alone with a warning.
  */
-export function applyEffortSettings(cfg, log, { dryRun = false, file = copilotSettingsFile(), roles = ['architect', 'builder', 'reviewer'] } = {}) {
+export function applyEffortSettings(cfg, log, { dryRun = false, file = copilotSettingsFile(), roles = ['architect', 'builder', 'reviewer', 'deepReviewer'] } = {}) {
   const names = agentNames(cfg);
   let text = '';
   let data = {};
@@ -415,7 +505,7 @@ ${keepAlive}
 
 /**
  * The whole bootstrap.
- * @param {{ repo: string, config?: string, dryRun?: boolean, force?: boolean, install?: boolean, link?: boolean, allowSameFamily?: boolean, effort?: boolean, settingsFile?: string, print?: boolean, start?: boolean, kitRoot?: string, log: any }} o
+ * @param {{ repo: string, config?: string, profile?: string, dryRun?: boolean, force?: boolean, install?: boolean, link?: boolean, allowSameFamily?: boolean, effort?: boolean, settingsFile?: string, print?: boolean, start?: boolean, kitRoot?: string, log: any }} o
  */
 export async function bootstrap(o) {
   const { log, dryRun = false } = o;
@@ -433,7 +523,15 @@ export async function bootstrap(o) {
     raw = JSON.parse(fs.readFileSync(path.join(repo, '.goal-loop', 'config.json'), 'utf8'));
     log.info('using the existing .goal-loop/config.json');
   }
-  const cfg = resolveGoalLoopConfig(raw, { allowSameFamily: o.allowSameFamily });
+  // The rigor profile: --profile, else the config's, else detected from what the repository holds.
+  if (o.profile && !PROFILES.includes(o.profile)) throw new Refusal(`--profile must be one of ${PROFILES.join(', ')}`, 2);
+  const asked = o.profile ?? raw.rigor?.profile ?? 'auto';
+  const found = asked === 'auto' ? detectProfile(repo) : null;
+  const cfg = resolveGoalLoopConfig(raw, { allowSameFamily: o.allowSameFamily, detected: found?.profile, profile: o.profile });
+  if (found) cfg.rigor.detected = { reason: found.reason, ...found.signals };
+  if (!o.force) refuseHalfAppliedProfile(repo, cfg, o.profile);
+  log.info(`rigor: profile ${cfg.rigor.profile}, so issues start at the ${BASE_TIER[cfg.rigor.profile]} tier (${
+    o.profile ? 'from --profile' : found ? `detected: ${found.reason}` : 'from the config'}). Change it with setup --profile ${PROFILES.join('|')} --force.`);
 
   log.info('prerequisites:');
   const missing = await checkPrerequisites(log);

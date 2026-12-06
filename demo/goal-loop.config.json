@@ -8,9 +8,12 @@
   },
   "effort": {
     "orchestrator": "high",
-    "architect": "max",
-    "builder": "high",
-    "reviewer": "max"
+    "architect": "high",
+    "builder": "high"
+  },
+  "rigor": {
+    "profile": "app",
+    "escalateBaseAfter": 2
   },
   "gate": {
     "command": "npm test",
@@ -18,6 +21,16 @@
   },
   "tests": {
     "focused": "npx vitest run <test file>"
+  },
+  "commands": {
+    "timeoutMinutes": 10
+  },
+  "visual": {
+    "buildCommand": "npm run build",
+    "serveCommand": "npm run preview -- --port 4173 --strictPort",
+    "url": "http://localhost:4173/",
+    "setup": "scripts/visual-setup.mjs",
+    "timeoutSeconds": 180
   },
   "caps": {
     "maxIssuesPerPlan": 10,

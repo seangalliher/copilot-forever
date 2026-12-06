@@ -8,9 +8,14 @@
   },
   "effort": {
     "orchestrator": "high",
-    "architect": "max",
+    "architect": "high",
     "builder": "high",
-    "reviewer": "max"
+    "reviewer": "high",
+    "deepReviewer": "max"
+  },
+  "rigor": {
+    "profile": "auto",
+    "escalateBaseAfter": 2
   },
   "agents": {
     "namePrefix": "Goal "
@@ -21,6 +26,25 @@
   },
   "tests": {
     "focused": "npm test -- <test file>"
+  },
+  "review": {
+    "firstRoundMinutes": 15,
+    "deltaRoundMinutes": 8
+  },
+  "commands": {
+    "timeoutMinutes": 10
+  },
+  "buildPrompts": {
+    "maxPerRun": 3,
+    "maxBytes": 4096,
+    "minutes": 10
+  },
+  "visual": {
+    "buildCommand": "npm run build",
+    "serveCommand": "npm run preview -- --port 4173 --strictPort",
+    "url": "http://localhost:4173/",
+    "setup": "",
+    "timeoutSeconds": 180
   },
   "caps": {
     "maxIssuesPerPlan": 12,

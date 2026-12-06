@@ -119,6 +119,15 @@ export const DEFAULTS = Object.freeze({
       'the completion notification was not delivered. Check the output of that work now. For anything still running, ' +
       'wait in the foreground (a sync wait or a read with a timeout) instead of ending the turn.',
   },
+  // Cost check: during a run, the watcher reads the session log (at most every checkEveryMinutes)
+  // and warns once per role when one subagent role other than the builder takes more than
+  // maxRoleSharePct of the agents' time, after at least minAgentMinutes of it. The warning also
+  // goes into the status file (cost_warning), where the agent reads it. 0 = off.
+  budget: {
+    maxRoleSharePct: 40,
+    minAgentMinutes: 60,
+    checkEveryMinutes: 30,
+  },
   // Stop resume: continue the agent when it ended the session (task_complete) and neither a trim
   // request, an owed continue, a recent trim nor the stop marker (files.stopMarker) explains it.
   // With a marker for that stop, it stays stopped and you are notified once. See src/stop.mjs.
@@ -226,6 +235,8 @@ export function validate(cfg) {
   if (typeof s.enabled !== 'boolean') p.push('stall.enabled must be true or false');
   for (const k of ['quietMinutes', 'maxTries', 'maxPerDay']) if (!isPosInt(s[k]) || s[k] < 1) p.push(`stall.${k} must be a positive integer`);
   if (typeof s.text !== 'string' || !s.text.trim()) p.push('stall.text must be non-empty');
+  for (const k of ['maxRoleSharePct', 'minAgentMinutes', 'checkEveryMinutes']) if (!isPosInt(cfg.budget?.[k])) p.push(`budget.${k} must be a non-negative integer`);
+  if (cfg.budget?.maxRoleSharePct > 100) p.push('budget.maxRoleSharePct must be 100 or less (0 = off)');
   const sp = cfg.stop;
   if (typeof sp.enabled !== 'boolean') p.push('stop.enabled must be true or false');
   for (const k of ['quietMinutes', 'retryMinutes', 'maxTries', 'maxPerDay']) if (!isPosInt(sp[k]) || sp[k] < 1) p.push(`stop.${k} must be a positive integer`);
@@ -279,6 +290,7 @@ export function resolveConfig(raw, baseDir, file = null) {
   cfg.staleStateFile = path.join(cfg.stateDir, `stale-${cfg.instanceName}.json`);
   cfg.sharedStateFile = path.join(cfg.stateDir, `shared-${cfg.instanceName}.json`);
   cfg.pendingContinueFile = path.join(cfg.stateDir, `pending-continue-${cfg.instanceName}.json`);
+  cfg.costStateFile = path.join(cfg.stateDir, `cost-${cfg.instanceName}.json`);
   cfg.trimDueStateFile = path.join(cfg.stateDir, `trim-due-${cfg.instanceName}.json`);
   cfg.installMarker = path.join(cfg.stateDir, `installed-${cfg.instanceName}.json`);
   return cfg;

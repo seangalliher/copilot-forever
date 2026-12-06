@@ -47,18 +47,18 @@ sequenceDiagram
 
   O->>GH: gh issue list (queue), pick batch, label in-progress
   loop each issue in the batch
-    opt issue unclear or a design choice is open
-      O->>A: build-prompt (verify-first against the code)
-      A-->>O: .goal-loop/prompts/ISSUE.md
+    opt a stated trigger only (hard stop, open shared interface, wrong premise), at most maxPerRun
+      O->>A: build-prompt (trigger recorded in the handoff)
+      A-->>O: .goal-loop/prompts/ISSUE.md (under maxBytes, no scripts)
     end
-    O->>B: one issue, branch, files in scope, focused test command
+    O->>B: the issue as the brief, branch, files in scope, focused test command
     B-->>O: changes left unstaged + report (files, tests, criteria)
-    O->>O: run the focused tests itself, stage files by name
+    O->>O: run the focused tests itself, screenshots if the UI changed, stage files by name
     loop review round, at most maxReviewRounds
       O->>R: staged diff, what it claims, the consumer that must accept it
       R-->>O: findings + verdict
       alt blocking findings
-        O->>B: fresh delegation with the exact findings
+        O->>B: fresh delegation with the exact blockers (never via the Architect)
         B-->>O: repair
       end
     end
@@ -81,9 +81,10 @@ sequenceDiagram
 | Role | Model (default) | Does | Never |
 |---|---|---|---|
 | **Orchestrator** | `claude-sonnet-5.5` | Runs the loop: plan approval, batching, every delegation, focused-test check, staging, commits, the gate, push, PR, merge (if the policy allows), closure, handoff. | Pushes to the default branch, enables auto-merge, treats an automated "Continue." as plan approval. |
-| **Architect** | `claude-sonnet-5.5` | `intake` (plan), `file-issues` (after approval), `build-prompt` (verify-first), `triage` (failures). | Edits code or tests, closes issues, pushes, merges. |
+| **Architect** | `claude-sonnet-5.5`, effort high | `intake` (plan, with a Design section when there is a UI), `file-issues` (after approval), `build-prompt` (only on a stated trigger, under `buildPrompts.maxBytes`), `triage` (failures). | Edits code or tests, writes scripts or probes, writes a build prompt for a repair round, closes issues, pushes, merges. |
 | **Builder** | `claude-sonnet-5.5` | Implements one issue with focused tests; repairs exactly the findings it is given. | Makes design decisions, adds dependencies, stages, commits, weakens a test. Stops and reports instead of guessing. |
-| **Diff Reviewer** | `gpt-6.1-sol` (fallback `gpt-6-luna`) | Asks "does the next consumer accept this change?": renders what crosses the boundary, probes untested paths, checks that each test would fail without the fix. | Edits, stages or commits; approves because tests pass. |
+| **Diff Reviewer** | `gpt-6.1-sol` (fallback `gpt-6-luna`), effort high | Asks "does the next consumer accept this change?": renders what crosses the boundary, probes untested paths, checks that each test would fail without the fix. Sorts each finding as a blocker or a follow-up. Reviews round 1 of an ordinary change and every delta round, which covers only the repair diff. | Edits, stages or commits; approves because tests pass; promotes a follow-up to a blocker. |
+| **Deep Reviewer** | the reviewer's model, effort max | The same reviewer, for round 1 of a risky change (security or privacy, untrusted input, stored data, a shared contract, CI and deploy), and the once-per-run acceptance review of the finished product against the goal. | The same. |
 
 The reviewer must be a different model family from the Builder; bootstrap refuses a same-family config. Models are passed explicitly on every delegation.
 
@@ -95,17 +96,22 @@ The reviewer must be a different model family from the Builder; bootstrap refuse
 | Before each batch | Checks the caps (`maxBatchesPerRun`, `maxIssuesPerPlan`, `maxDiscoveredIssuesPerRun`). If one is reached: finishes the batch in hand, writes the handoff, stops. |
 | The plan is shown | Waits. Only a human message containing `APPROVE PLAN` counts. |
 | Picking a batch | Takes the first issue whose dependencies are closed, plus up to `maxBatchSize - 1` issues tightly coupled to it (a dependency, or the same files or interface). Never unrelated issues. |
-| An issue is unclear | Asks the Architect for a verify-first build prompt instead of sending the issue straight to the Builder. |
+| Briefing the Builder | The issue is the brief. A build prompt only on a stated trigger (a Builder hard stop that needs a design decision, an interface later issues depend on that the plan leaves open, a premise the code contradicts), recorded in the handoff, at most `buildPrompts.maxPerRun` per run; an oversize prompt or a script beside it is discarded. Never for a repair round. |
+| An issue changes the UI | Takes the screenshots (`screenshots.mjs`: light and dark, desktop and phone), gives them to the reviewer with the plan's Design section, and publishes them in the PR. |
+| The status file has a `cost_warning` | Notes it in the handoff and cuts that role back for the rest of the run (no more build prompts; Diff Reviewer for round 1 unless clearly risky). |
 | The Builder hits a hard stop | Sends it to the Architect for triage; a decision reserved for the human goes to the human. |
-| Review finds a blocker or a repair regression | Fresh Builder delegation with the exact findings, then a delta review (a full review if a shared interface changed). |
-| Review finds code the issue does not need (size) | Deletes it with the round's other repairs; from round 2 on, only leftovers the change itself made unused are deleted and other size findings go to the follow-up issue. A size-only repair that just removes code the change added runs the focused tests with no further review round. |
-| Review round `maxReviewRounds` ends not ready | Parks the issue (`needs-human` label, comment with open findings and a recommendation) and continues with independent work. |
+| Picking an issue | Starts it at the rigor profile's tier (`app` light, `service` standard, `system` full), or the plan's **Rigor** line if higher. Raises it one tier, never lowers it, on evidence: a risky change, a repair that still has blockers, a red gate it caused, a design hard stop, or a break outside its files. After `rigor.escalateBaseAfter` raises in a run, issues start a tier higher. |
+| Round 1 of a change | At light, the Diff Reviewer (a risky change is raised to standard first). At standard, the Deep Reviewer when it touches security or privacy, untrusted input, stored data, a shared contract or CI and deploy, otherwise the Diff Reviewer. At full, always the Deep Reviewer, checking the changed code's callers. |
+| Review finds a blocker or a repair regression | Fresh Builder delegation with the exact blockers, then a delta review of only the repair diff (`git diff <previous tree> <new tree>`) by the Diff Reviewer (a full review if a shared interface changed). |
+| Review finds a follow-up | Checks the sorting first: a finding with ordinary reach (any supported device or input, a missing or refusing dependency), an accessibility failure or a break with an earlier issue's code is moved to the blockers. A true follow-up goes to the batch's follow-up issue and never starts a repair round. |
+| Review finds code the issue does not need (size) | A follow-up, unless the extra code breaks something. Leftovers the change itself made unused are deleted with a blocker repair, or alone with only the focused tests and no further review round. |
+| Review round `maxReviewRounds` ends with blockers open | Parks the issue (`needs-human` label, comment with open blockers and a recommendation) and continues with independent work. |
 | The gate is red | Finds the issue that caused it, repairs, re-reviews, commits, gates again. |
 | Merge policy `human` | Starts the next batch only if it doesn't depend on the unmerged PR; otherwise writes the handoff and waits with a watchdog. |
 | Merge policy `agent-after-green` | Merges only after green CI checks and a receipt that matches the PR head. A repository with no CI is treated as `human`. |
 | After a merge | Checks each issue's state; closes any GitHub missed, with a comment linking the PR. |
 | Finding new problems | Files immediately only for security, data integrity or a blocker; everything else goes into one follow-up issue per batch. |
-| No unparked issue left | Final addendum (what was built, PRs, receipts, review rounds, parked items, wall-clock time), then stops. |
+| No unparked issue left, every PR merged | Runs the acceptance review once: the Deep Reviewer gets the goal and the default branch, no diff, and tries every requirement as a user. Its blockers become one queue issue (a discovered issue, one tier above the base), worked as usual; with the discovered-issue cap full, they are parked in the handoff instead. The handoff records the findings before anything is filed, then the filing, both keyed to the plan's `Approved:` time: a resumed session files from the record instead of reviewing again. Then the final addendum (what was built, PRs, receipts, review rounds, acceptance result, parked items, wall-clock time), and stops. |
 
 ## Where state lives
 

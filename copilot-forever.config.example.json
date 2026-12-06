@@ -63,6 +63,11 @@
     "maxPerDay": 24,
     "text": "Continue. You ended your turn at {time} waiting on background work ({work}), and nothing woke you: the completion notification was not delivered. Check the output of that work now. For anything still running, wait in the foreground (a sync wait or a read with a timeout) instead of ending the turn."
   },
+  "budget": {
+    "maxRoleSharePct": 40,
+    "minAgentMinutes": 60,
+    "checkEveryMinutes": 30
+  },
   "notify": true,
   "copilot": {
     "supportedMajors": [1],

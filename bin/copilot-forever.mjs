@@ -39,7 +39,8 @@ Commands
   report [--session <id|path>] [--out <file>] [--json]
                               Timing report: where the session's time went, per role and per run
   goal-loop --repo <folder>   Render the goal-loop agents, gate and handoff into a repository
-       [--goal-config <file>] [--no-install] [--no-effort] [--start] (same as bootstrap.mjs)
+       [--goal-config <file>] [--profile app|service|system]
+       [--no-install] [--no-effort] [--start] (same as bootstrap.mjs)
   loop --mode ralph [--repo <folder>] [--max-iterations <n>]
                               Run the goal loop as fresh copilot -p Orchestrator runs (Ralph mode)
   loop approve-plan [--repo <folder>]
@@ -68,6 +69,7 @@ const { values: o, positionals } = parseArgs({
     'stop-host': { type: 'boolean', default: false },
     timeout: { type: 'string' },
     'goal-config': { type: 'string' },
+    profile: { type: 'string' },
     'no-install': { type: 'boolean', default: false },
     'no-effort': { type: 'boolean', default: false },
     'no-link': { type: 'boolean', default: false },
@@ -92,9 +94,9 @@ async function main() {
   }
   if (cmd === 'init') return init();
   if (cmd === 'goal-loop' || cmd === 'setup') {
-    if (!o.repo && cmd === 'goal-loop') throw new Refusal('usage: copilot-forever goal-loop --repo <folder> [--goal-config <file>] [--dry-run] [--force] [--no-install] [--no-effort]', 2);
+    if (!o.repo && cmd === 'goal-loop') throw new Refusal('usage: copilot-forever goal-loop --repo <folder> [--goal-config <file>] [--profile app|service|system] [--dry-run] [--force] [--no-install] [--no-effort]', 2);
     const { bootstrap } = await import('../src/goal-loop.mjs');
-    await bootstrap({ repo: o.repo ?? '.', config: o['goal-config'], dryRun, force: o.force, install: !o['no-install'], link: !o['no-link'],
+    await bootstrap({ repo: o.repo ?? '.', config: o['goal-config'], profile: o.profile, dryRun, force: o.force, install: !o['no-install'], link: !o['no-link'],
       allowSameFamily: o['allow-same-family'], effort: !o['no-effort'], start: o.start, log: new Logger({ dryRun, prefix: `${cmd}: ` }) });
     return 0;
   }

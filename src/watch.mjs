@@ -29,6 +29,7 @@ import { busyProcesses, compactionSummaryHead, forcedContinueText, forcedHandoff
 import { agentPs, activeRepoSessions, findStandaloneHost, readToken, startHost, stopHost } from './host.mjs';
 import { tailEvents } from './logtail.mjs';
 import { notify } from './notify.mjs';
+import { analyze, readSessionEvents, sessionFiles } from './report.mjs';
 import { maybeResume, maybeStallResume } from './resume.mjs';
 import { isListening, onRun, pidAlive, processTable } from './proc.mjs';
 import { checkSchema, readEvents } from './schema.mjs';
@@ -266,7 +267,15 @@ async function watchInner(cfg, log, { dryRun, force, timer = runTimer() }) {
       log.warn(`could not look up the AHP session URI: ${e.message}`);
     }
   }
+  let cost;
+  try {
+    cost = await maybeCostWarning(cfg, log, { session, dryRun, notify: (title, body) => notify(cfg, log, title, body) });
+  } catch (e) {
+    log.warn(`cost check failed: ${e.message}`);
+    cost = { state: 'error', warning: null };
+  }
   const st = statusObject(cfg, session, ahpSession, session.size);
+  st.cost_warning = cost.warning ?? null;
   if (dryRun) log.info(`status would be: ${JSON.stringify(st)}`);
   else writeJsonAtomic(cfg.files.status, st);
   let stale;
@@ -338,7 +347,7 @@ async function watchInner(cfg, log, { dryRun, force, timer = runTimer() }) {
       escalate = { state: 'error' };
     }
     if (escalate.force?.state === 'trimmed') return { ...escalate.force.result, escalate, stale, shared };
-    return { state: 'status', status: st, resume, stall, stop, stale, shared, pending, escalate };
+    return { state: 'status', status: st, resume, stall, stop, stale, shared, pending, escalate, cost };
   }
 
   // ---- trim run ------------------------------------------------------------------------------
@@ -688,6 +697,41 @@ async function checkTurn(cfg, log, sessionDir, sinceMs) {
 function authAdvice(cfg) {
   const hours = Math.round((cfg.watch.pendingContinueAuthMaxTries * cfg.watch.intervalMinutes) / 60);
   return `The restarted agent host has no Copilot sign-in yet. Open VS Code: it reconnects to the host and passes your sign-in. The watcher retries the continue every ${cfg.watch.intervalMinutes} minutes for up to ${hours} h.`;
+}
+
+// ---- cost check ---------------------------------------------------------------------------------
+// A run where one role quietly eats the budget only shows in the report afterwards (2026-11: the
+// Architect took 7h46m of 10h14m of agent time, and nobody saw it until the run was over). So the
+// watcher runs the report's role-share check during the run, at most every
+// budget.checkEveryMinutes, notifies once per role, and puts the warning in the status file, which
+// the agent reads at its safe points.
+
+/**
+ * @param {{ session: { id: string }, dryRun?: boolean, notify: (title: string, body: string) => Promise<any>, now?: number }} io
+ * @returns {Promise<{ state: string, warning: string | null }>}
+ */
+export async function maybeCostWarning(cfg, log, io) {
+  const { session, dryRun = false, notify: tell, now = Date.now() } = io;
+  const b = cfg.budget;
+  if (!b?.maxRoleSharePct) return { state: 'off', warning: null };
+  let prev = {};
+  try { prev = readJson(cfg.costStateFile) ?? {}; } catch { /* none yet */ }
+  if (prev.session_id !== session.id) prev = { session_id: session.id, warned: [] };
+  const due = !prev.checked_at || now - Date.parse(prev.checked_at) >= b.checkEveryMinutes * 60000;
+  if (!due) return { state: 'not-due', warning: prev.warning ?? null };
+  const { events } = await readSessionEvents(sessionFiles(cfg, session.id));
+  const r = analyze(events, { maxRoleSharePct: b.maxRoleSharePct, minAgentMs: b.minAgentMinutes * 60000 });
+  const warning = r.warnings.length ? r.warnings.map((w) => w.message).join('; ') : null;
+  const fresh = r.warnings.filter((w) => !(prev.warned ?? []).includes(w.role));
+  if (dryRun) {
+    if (warning) log.info(`cost check: ${warning}`);
+    return { state: fresh.length ? 'would-notify' : 'checked', warning };
+  }
+  writeJsonAtomic(cfg.costStateFile, { session_id: session.id, checked_at: new Date(now).toISOString(), warning, warned: [...new Set([...(prev.warned ?? []), ...fresh.map((w) => w.role)])] });
+  if (!fresh.length) return { state: 'checked', warning };
+  log.warn(`cost check: ${warning}`);
+  await tell('Agent cost warning', `${fresh.map((w) => w.message).join('; ')}. The agent sees this in its status file. Run copilot-forever report for the breakdown by issue and task.`);
+  return { state: 'notified', warning };
 }
 
 // ---- pending continue after a trim ------------------------------------------------------------

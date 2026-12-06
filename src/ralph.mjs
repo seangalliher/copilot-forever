@@ -81,6 +81,26 @@ export function changes(before, after) {
   return { issues: diff(before.issues, after.issues), prs: diff(before.prs, after.prs) };
 }
 
+/**
+ * How far the current plan's acceptance review got, from the handoff: 'none', 'reviewed' (the review
+ * is recorded with its findings, but not yet filed) or 'filed'; 'unkeyed' when PLAN.md has no
+ * `Approved:` line to key the record to. Each line names its plan by the
+ * `Approved:` time at the top of PLAN.md, so a later goal in the same repository gets its own review.
+ */
+export function acceptanceState(repo) {
+  const p = paths(repo);
+  let plan;
+  let handoff;
+  try { plan = fs.readFileSync(p.plan, 'utf8'); } catch { return 'unkeyed'; }
+  try { handoff = fs.readFileSync(p.handoff, 'utf8'); } catch { handoff = ''; }
+  const approved = /^[ \t*]*Approved:[ \t*]*(.+?)[ \t]*$/m.exec(plan)?.[1];
+  if (!approved) return 'unkeyed';
+  const esc = approved.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const line = (name) => new RegExp(`(?:\\*\\*)?${name}:(?:\\*\\*)?[ \\t]*plan approved ${esc}[ \\t]*;`, 'i').test(handoff);
+  if (line('Acceptance filed')) return 'filed';
+  return line('Acceptance review') ? 'reviewed' : 'none';
+}
+
 /** What the next run should do. */
 export function nextPhase(cfg, repo, snap) {
   const p = paths(repo);
@@ -95,6 +115,15 @@ export function nextPhase(cfg, repo, snap) {
   const parked = cfg.github.labels.needsHuman;
   const open = snap.issues.filter((i) => String(i.state).toUpperCase() === 'OPEN');
   const workable = open.filter((i) => !labelNames(i).split(',').includes(parked));
+  const acceptance = workable.length ? null : acceptanceState(repo);
+  if (acceptance === 'unkeyed') {
+    return { phase: 'stop', reason: `queue done, but ${GL}/PLAN.md has no \`Approved: <time>\` line to key the acceptance review to: add one at its top (when you approved it), then run again` };
+  }
+  if (!workable.length && acceptance !== 'filed') {
+    const openPrs = snap.prs.filter((pr) => String(pr.state).toUpperCase() === 'OPEN').map((pr) => `#${pr.number}`);
+    if (openPrs.length) return { phase: 'stop', reason: `queue done, but ${openPrs.join(', ')} not merged yet: merge, then run again for the acceptance review` };
+    return { phase: 'acceptance' };
+  }
   if (!workable.length) {
     return { phase: 'stop', reason: open.length ? `queue done; ${open.length} issue(s) parked with ${parked}` : 'queue done: every goal-loop issue is closed', done: true };
   }
@@ -126,9 +155,14 @@ The human approved \`.goal-loop/PLAN.md\` (the runner checked \`.goal-loop/PLAN.
     batch: `
 ## This run: one batch
 
-Read the latest addendum in \`.goal-loop/handoff.md\`, then the open \`${cfg.github.labels.queue}\` issues. Complete **at most one batch** by **Phase 2** of your agent file: Builder (\`${cfg.models.builder}\`), focused tests, Diff Reviewer (\`${cfg.models.reviewer}\`, fallback \`${cfg.models.reviewerFallback}\`), review rounds (park after round ${cfg.caps.maxReviewRounds}), one gate with \`node .goal-loop/gate.mjs\`, push the branch, one PR, merge policy \`${cfg.github.mergePolicy}\`, verified closure.
+Read the latest addendum in \`.goal-loop/handoff.md\`, then the open \`${cfg.github.labels.queue}\` issues. Complete **at most one batch** by **Phase 2** of your agent file, at the tiers its **Rigor** section sets (profile \`${cfg.rigor.profile}\`; take the run's base tier and the raises so far from the handoff): Builder (\`${cfg.models.builder}\`), focused tests, Diff Reviewer or, for a risky change, Deep Reviewer (\`${cfg.models.reviewer}\`, fallback \`${cfg.models.reviewerFallback}\`), repair rounds for blockers only (sorted by reach, as your agent file says) with follow-ups to one follow-up issue (park after round ${cfg.caps.maxReviewRounds}), one gate with \`node .goal-loop/gate.mjs\`, push the branch, one PR, merge policy \`${cfg.github.mergePolicy}\`, verified closure.
 
-If a batch from an earlier run is half done (see the handoff), finish that one instead of starting another. If no batch can start, because every remaining issue depends on an unmerged PR or is parked, say so in the handoff and end without changes. Do not start a second batch.
+If a batch from an earlier run is half done (see the handoff), finish that one instead of starting another. If this batch closes the last open issue after the acceptance review was filed, also write the final addendum. If no batch can start, because every remaining issue depends on an unmerged PR or is parked, say so in the handoff and end without changes. Do not start a second batch.
+`,
+    acceptance: `
+## This run: the acceptance review
+
+Every \`${cfg.github.labels.queue}\` issue is closed or parked and every loop PR is merged. Run the **acceptance review** from **When you are done** in your agent file, steps 1 to 4. If the handoff already has this plan's **Acceptance review:** record, do not review again: file from the record (steps 3 and 4). Otherwise: the Deep Reviewer (\`${cfg.models.reviewer}\`, fallback \`${cfg.models.reviewerFallback}\`) on the default branch with the goal, the parked issues and no diff; the record with every finding before anything else; the follow-up issue; the blockers as one \`${cfg.github.labels.queue}\` issue (or parked if \`caps.maxDiscoveredIssuesPerRun\` is full); then the **Acceptance filed:** line. Do not build anything in this run: a later run works that issue as a batch. If there are no blockers, also write the final addendum.
 `,
   }[phase];
   return head + body + tail;
@@ -240,6 +274,7 @@ export async function ralphLoop(o) {
     fs.writeFileSync(files.prompt, promptText(cfg, next.phase, iteration));
     const planBefore = fileHash(p.plan);
     const handoffBefore = fileHash(p.handoff);
+    const acceptanceBefore = acceptanceState(repo);
     const startedAt = nowIso();
     log.info(`run ${iteration}: phase ${next.phase} started; output ${path.relative(repo, files.log)}`);
     const res = await runCopilot(cfg, repo, args, files.log, cfg.ralph.iterationTimeoutMinutes * 60000);
@@ -257,7 +292,8 @@ export async function ralphLoop(o) {
     }
     const ch = changes(snap, after);
     const planChanged = fileHash(p.plan) !== planBefore;
-    const progress = ch.issues.length > 0 || ch.prs.length > 0 || (next.phase === 'plan' && planChanged);
+    const progress = ch.issues.length > 0 || ch.prs.length > 0 || (next.phase === 'plan' && planChanged)
+      || (next.phase === 'acceptance' && acceptanceState(repo) !== acceptanceBefore);
     const entry = {
       iteration, phase: next.phase, startedAt, endedAt, exitCode: res.code, timedOut: !!res.timedOut,
       issuesTouched: ch.issues, prsTouched: ch.prs, planChanged, handoffUpdated: fileHash(p.handoff) !== handoffBefore,

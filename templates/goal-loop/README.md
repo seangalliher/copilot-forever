@@ -11,9 +11,10 @@ flowchart TD
   A2 --> Q[("GitHub issue queue")]
   Q --> O["Orchestrator: next batch<br/>(1-3 coupled issues)"]
   O --> B["Builder: one issue,<br/>focused tests"]
-  B --> R["Diff Reviewer<br/>(other model family)"]
-  R -->|"findings (rounds 1-3)"| B
-  R -->|"round 3 not converged"| P["park: needs-human"]
+  B --> R["Diff Reviewer, or Deep Reviewer<br/>for a risky change<br/>(other model family)"]
+  R -->|"blockers (rounds 1-3)"| B
+  R -->|"follow-ups"| F["one follow-up issue<br/>per batch"]
+  R -->|"round 3 still has blockers"| P["park: needs-human"]
   R -->|ready| C["commit"]
   C --> GT["gate.mjs: full tests<br/>receipt bound to commit"]
   GT -->|red| B
@@ -30,12 +31,14 @@ The [Orchestrator map](https://github.com/seangalliher/copilot-forever/blob/main
 | File | What it is |
 |---|---|
 | `.github/agents/orchestrator.agent.md` | Runs the loop: plan approval, batches, delegation, review rounds, gate, PRs, closure, handoff, stop file, caps, and copilot-forever's safe-point rule for log trims. |
-| `.github/agents/architect.agent.md` | Goal intake (plan and issues with acceptance criteria and dependencies), verify-first build prompts, failure triage. Never edits code. |
+| `.github/agents/architect.agent.md` | Goal intake (plan and issues with acceptance criteria and dependencies, and a Design section with tokens and patterns when there is a UI), a short build prompt only on a stated trigger, failure triage. Never edits code or writes scripts. |
 | `.github/agents/builder.agent.md` | Implements one issue with focused tests. Makes no architectural decisions, never commits. |
-| `.github/agents/diff-reviewer.agent.md` | Adversarial review of the staged diff: "does the next consumer accept this change?" Read-only tools. |
+| `.github/agents/diff-reviewer.agent.md` | Adversarial review of the staged diff: "does the next consumer accept this change?" Sorts findings by reach: blockers (anything a real user or caller would hit in ordinary use, including on other devices or when a dependency refuses, and accessibility failures) start a repair round; follow-ups (no ordinary reach: polish, injected-fault edge cases) go to one follow-up issue per batch. At the end of a run, the Deep Reviewer runs one acceptance review of the finished product against the goal. Round 1 of an ordinary change and every delta round, which reviews only the repair diff. Read-only tools. |
+| `.github/agents/deep-reviewer.agent.md` | The same reviewer under its own name, so it can run at a higher effort: round 1 of a risky change (security or privacy, untrusted input, stored data, a shared contract, CI and deploy). |
 | `.github/copilot-instructions.md` | Shared standing orders: evidence standard, focused tests vs the gate, no `git add -A`, deletion check, faithful reporting, scope and escalation. If you already have this file, bootstrap leaves it alone and writes `.goal-loop/copilot-instructions.goal-loop.md` for you to merge. |
 | `.goal-loop/config.json` | Models per role, gate command, caps, branch prefix, merge policy, labels. |
 | `.goal-loop/gate.mjs` | The gate: runs `gate.command` on a clean committed tree and writes a receipt. No dependencies. |
+| `.goal-loop/screenshots.mjs` | The visual check for a UI change: builds and serves the app (`visual` in the config), takes light, dark, desktop and phone screenshots with the repository's Playwright, and with `--publish` stores them on the `goal-loop/screenshots` branch and prints the Markdown for the PR. |
 | `.goal-loop/GOAL.md` | Your goal. Never overwritten by bootstrap. |
 | `.goal-loop/handoff.md` | The handoff file; the Orchestrator appends an addendum after every batch and at every stop. |
 | `.goal-loop/copilot-forever.config.json` | The keep-alive config for this repository. |
@@ -77,20 +80,53 @@ Preview everything first with `--dry-run`, which writes nothing. `npx copilot-fo
 | `models.orchestrator` / `architect` / `builder` | `claude-sonnet-5.5` (all three) | Written into each agent's `model:` line and passed explicitly on every delegation. |
 | `models.reviewer` / `reviewerFallback` | `gpt-6.1-sol` / `gpt-6-luna` | Must be a different model family from the builder; bootstrap refuses otherwise (`--allow-same-family` overrides, not recommended). |
 | `effort.orchestrator` | `high` | The Orchestrator is the main session: set this level in the chat's model picker (persistent mode); Ralph mode passes it as `--reasoning-effort`. |
-| `effort.architect` / `builder` / `reviewer` | `max` / `high` / `max` | Reasoning effort per subagent. The bootstrap writes them to Copilot's user settings (`~/.copilot/settings.json`, `subagents.agents.<agent name>.effortLevel`), touching only the kit's own agent names and keeping your file as it was before the first change as `settings.json.bak-copilot-forever`. An agent file kept with an older name (a rerun without `--force`) gets no entry and a warning. `--no-effort` (on `bootstrap.mjs` and `copilot-forever goal-loop`) skips this; `/subagents` changes it by hand. Levels: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, or `inherit` (the parent session's). Max where judgement is the product (the plan, the review), High where the spec and the review carry the quality (building, coordinating). |
-| `agents.namePrefix` | `Goal ` | Prefix for the agents' names: Goal Orchestrator, Goal Architect, Goal Builder, Goal Diff Reviewer. Copilot keys the effort settings by agent name for the whole user, so the prefix keeps them apart from agents of the same name in your other repositories. |
+| `effort.architect` / `builder` / `reviewer` / `deepReviewer` | `high` / `high` / `high` / `max` | Reasoning effort per subagent. The bootstrap writes them to Copilot's user settings (`~/.copilot/settings.json`, `subagents.agents.<agent name>.effortLevel`), touching only the kit's own agent names and keeping your file as it was before the first change as `settings.json.bak-copilot-forever`. An agent file kept with an older name (a rerun without `--force`) gets no entry and a warning. `--no-effort` (on `bootstrap.mjs` and `copilot-forever goal-loop`) skips this; `/subagents` changes it by hand. Levels: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, or `inherit` (the parent session's). Max where judgement is the product (the review of a risky change), High elsewhere. The Architect was Max until a run where it wrote a build prompt for every issue and repair round and took 76% of the agents' time; its plan is reviewed by you at approval, so High is enough. |
+| `rigor.profile` | `auto` | `app`, `service` or `system`: how much process the loop spends per issue (see [Rigor profiles](#rigor-profiles)). `auto` is replaced at setup by the profile detected from the repository. `setup --profile <p> --force` switches it. |
+| `rigor.escalateBaseAfter` | `2` | After this many raises in a run (one issue raised twice counts two), issues start one tier higher for the rest of the run. |
+| `agents.namePrefix` | `Goal ` | Prefix for the agents' names: Goal Orchestrator, Goal Architect, Goal Builder, Goal Diff Reviewer, Goal Deep Reviewer. Copilot keys the effort settings by agent name for the whole user, so the prefix keeps them apart from agents of the same name in your other repositories. |
 | `gate.command` | `npm test` | Your repository's full test command. |
-| `gate.timeoutMinutes` | `30` | The gate fails when the command runs longer. |
+| `gate.timeoutMinutes` | `30` | The gate fails when the command runs longer, and stops the command and everything it started. |
+| `review.firstRoundMinutes` / `deltaRoundMinutes` | `15` / `8` | Time budgets the Orchestrator gives the reviewer for round 1 and for a delta round (which reviews only the repair diff). When the budget runs out, the reviewer reports what it checked and what it did not. |
+| `commands.timeoutMinutes` | `10` | The longest any agent waits on a single command (the gate has its own limit). A command that hangs is stopped and reported as failed. |
 | `tests.focused` | `npm test -- <test file>` | How the Builder runs focused tests; shown in briefs. |
+| `buildPrompts.maxPerRun` / `maxBytes` / `minutes` | `3` / `4096` / `10` | The issue is the Builder's brief. The Orchestrator asks the Architect for a build prompt only on a stated trigger (a Builder hard stop that needs a design decision, an interface later issues depend on that the plan leaves open, or a premise the code contradicts), records the trigger in the handoff, and never for a repair round. At most this many per run; a prompt over `maxBytes`, or any script beside it, is discarded; the Architect stops at about `minutes`. `maxPerRun: 0` allows none. |
+| `visual.buildCommand` / `serveCommand` / `url` | `npm run build` / `npm run preview -- --port 4173 --strictPort` / `http://localhost:4173/` | How `screenshots.mjs` builds and serves the app locally for the visual check (Vite's defaults). Set them for another stack; the Architect says in the plan if they need to change. |
+| `visual.setup` / `timeoutSeconds` | `""` / `180` | A module in the repository whose default export `async (page, { scheme, size })` runs before each screenshot (for example to add sample data), and the limit for the build and for the server to answer (the whole run is stopped at three times this). |
 | `caps.maxIssuesPerPlan` | `12` | At most this many issues filed from one plan. |
 | `caps.maxBatchesPerRun` | `8` | The Orchestrator stops after this many batches and writes a handoff. |
 | `caps.maxBatchSize` | `3` | At most this many tightly coupled issues per batch (3 or less). |
-| `caps.maxReviewRounds` | `3` | After this many review rounds the issue is parked for a human. |
+| `caps.maxReviewRounds` | `3` | After this many review rounds with blockers still open, the issue is parked for a human. Follow-ups never start a round. |
 | `caps.maxDiscoveredIssuesPerRun` | `3` | New issues the loop may file for problems it finds along the way. |
 | `github.branchPrefix` | `goal-loop/` | Batch branches. The loop never pushes to the default branch. |
 | `github.mergePolicy` | `human` | `human`: you merge PRs. `agent-after-green`: the Orchestrator merges its own PR after green CI checks and a matching gate receipt (never auto-merge, never admin). |
 | `github.labels` | `goal-loop`, `goal-loop:in-progress`, `goal-loop:needs-human` | The queue, the batch in progress, and parked issues. |
 | `keepAlive.port` / `thresholdMiB` | `47801` / `400` | Written into the copilot-forever config. |
+
+## Rigor profiles
+
+A small app and a large system need different amounts of process. Planning, review rounds and deep reviews that catch real bugs in a system with thousands of tests are mostly overhead on a weekend app. The loop sizes its process in two steps.
+
+**1. A profile per repository, picked at setup.** `setup` counts what git tracks: code files, test files, and package manifests (`package.json`, `pyproject.toml`, `go.mod`, `Cargo.toml` and the like; each manifest counts as a package). Files under `node_modules/`, `vendor/`, `third_party/`, `dist/`, `build/` and `.goal-loop/` are skipped. The Deep Reviewer stays at `max` in every profile: it reviews the risky changes. Reaching any one number is enough:
+
+| Profile | Picked when | Issues start at | Settings it changes from the defaults |
+|---|---|---|---|
+| `app` | below the `service` numbers, including a new, empty repository | light | `effort.reviewer` `medium`; review rounds 10 / 5 minutes; 1 build prompt per run |
+| `service` | 100 code files, 25 test files or 2 packages | standard | none: the defaults in this README |
+| `system` | 1,000 code files, 200 test files or 6 packages | full | review rounds 25 / 10 minutes; 6 build prompts per run, up to 8 KB and 15 minutes each; `gate.timeoutMinutes` 120 |
+
+Setup says which profile it picked and why. `.goal-loop/config.json` leaves out the values the profile sets, so changing `rigor.profile` there by hand takes effect on the next setup run. Add one of those keys to override the profile; your own value wins. `setup --profile <app|service|system> --force` switches profile and also drops your overrides of the profile's values, so the new one applies in full; your other settings stay.
+
+**2. A tier per issue, raised on evidence.** Each issue starts at the profile's tier, or higher where the plan's **Rigor** line says so (the Architect marks risky issues).
+
+| | light | standard | full |
+|---|---|---|---|
+| Build prompt | only after a Builder hard stop | also for an interface later issues depend on, or a premise the code contradicts | also for a change to code other modules call |
+| Round 1 review | Diff Reviewer | Deep Reviewer for a risky change, else Diff Reviewer | Deep Reviewer, checking the changed code's callers |
+| Focused tests | the issue's | the issue's | the issue's and its direct consumers' |
+
+The Orchestrator raises an issue one tier, and never lowers it, when the change turns out to be risky (security, untrusted input, stored data, a shared interface, CI), a repair still has blockers, the gate goes red because of it, the Builder stops on a design decision, or something breaks outside the issue's files. Every raise goes into the handoff with its evidence. After `rigor.escalateBaseAfter` raises in one run (one issue raised twice counts two), issues start a tier higher for the rest of the run, and the handoff recommends a heavier profile. When five or more issues ran with no raise and no round-1 blocker, the final addendum says the profile could be lighter. Only you change the profile.
+
+**What every tier keeps:** the reviewer from another model family, the receipted gate per batch, screenshots for UI changes, the round cap, PRs only, the STOP file and plan approval. Rigor sizes the work around them, never the safety.
 
 ## Safe defaults
 
@@ -101,6 +137,17 @@ Preview everything first with `--dry-run`, which writes nothing. `npx copilot-fo
 - **Reviewer on another model family**, on every change, before every commit.
 - **One receipted gate per batch**: `gate.mjs` refuses a dirty tree, binds the result to the commit and tree, fails if the tests change tracked files, and `--verify` fails if anything changed before the push.
 - **Escalation, not guessing**, for destructive data operations, weaker security, breaking public interfaces, spending, credentials, production access or a changed goal.
+
+## The visual check
+
+Tests prove a UI works; they do not show whether it looks finished, and people judge the whole loop by what it builds. So when the goal has a user interface:
+
+- The goal says what the bar is (`GOAL.md`, **Look and feel**), and the Architect's plan names the styling approach, the tokens and the patterns in a **Design** section, which you see at approval. Every UI issue's acceptance criteria name the patterns it must follow.
+- For an issue that changes what the user sees, the Builder and then the Orchestrator run `node .goal-loop/screenshots.mjs --label <issue>`: four full-page screenshots (light and dark, 1280 px and 390 px wide), plus `problems.txt` with any page or console errors.
+- The reviewer looks at them against the Design section in round 1. A missing or broken pattern the plan requires, or something overlapping, cut off or unreadable, is a blocker; taste beyond the plan is a follow-up.
+- The PR shows them: `--publish` stores them as a commit on the `goal-loop/screenshots` branch (built with a separate index, so the working tree and the batch branch are untouched) and prints the Markdown table.
+
+An issue that changes no UI pays nothing for this. The script needs Playwright in the repository and its Chromium (`npx playwright install chromium`).
 
 ## The gate
 
@@ -134,7 +181,9 @@ Each run is one step, chosen by the runner from the files and the queue:
 | A plan you have not approved, or one changed since you approved it | Stop: read the plan, then run `copilot-forever loop approve-plan --repo <path>` (or edit `GOAL.md`, delete `PLAN.md`, and run again for a new plan). |
 | Approved plan, no goal-loop issues yet | **file**: the Architect files the issues (capped). |
 | Open goal-loop issues that are not parked | **batch**: at most one batch (build, review rounds, gate, PR, merge policy, closure), then a handoff addendum. |
-| Every goal-loop issue closed or parked | Stop: done. |
+| Every goal-loop issue closed or parked, no loop PR open, and no **Acceptance filed:** line for this plan in the handoff | **acceptance**: the Deep Reviewer reviews the finished product against the goal, once per plan, and the run records the findings, then files its blockers as one queue issue, which later runs work as a batch. A run that recorded the review but did not file it is followed by one that files from the record. |
+| Every goal-loop issue closed or parked, a loop PR still open, acceptance not filed yet | Stop: merge the PRs, then run again. |
+| Every goal-loop issue closed or parked, acceptance filed for this plan | Stop: done. |
 
 The runner stops when the STOP file exists, when the queue is done, at `ralph.maxIterations` runs or `caps.maxBatchesPerRun` batch runs, or when `ralph.stallLimit` runs in a row touch no issue and no PR (the stall guard). With `mergePolicy: human`, a batch that waits on your merge makes no progress, so the stall guard stops the loop until you merge and run it again.
 
@@ -149,7 +198,7 @@ copilot -p "Ralph mode: read .goal-loop/ralph/run-003-batch-<time>.prompt.md and
         --usage-output-file .goal-loop/ralph/<run>.usage.json --share .goal-loop/ralph/<run>.transcript.md
 ```
 
-The Orchestrator then delegates to the Architect, Builder and Diff Reviewer with their own models, as in the persistent session.
+The Orchestrator then delegates to the Architect, Builder and Diff Reviewer (or Deep Reviewer) with their own models, as in the persistent session.
 
 **Logs**, all under `.goal-loop/ralph/` (gitignored): `runs.jsonl` has one line per run (step, start, end, exit code, timed out, issues and PRs touched, open issues before and after, progress), plus each run's output log, usage file and transcript. `runner.log` has the runner's own lines.
 
@@ -202,4 +251,4 @@ It is distilled from a loop that ran a large project for months; the parts that 
 
 ## Try it
 
-[The LoopBoard demo](https://github.com/seangalliher/copilot-forever/blob/main/demo/README.md) builds a local-first kanban board from an empty repository in a few hours of loop time, in either mode.
+[The LoopBoard demo](https://github.com/seangalliher/copilot-forever/blob/main/demo/README.md) builds a local-first kanban board from an empty repository, in either mode. Earlier runs took about 8 and 12 hours of working time ([the record](https://github.com/seangalliher/copilot-forever/blob/main/docs/one-shot-comparison.md)); a single agent session builds an app that small in minutes, so treat it as a tour of the loop, not a reason to use it.
