@@ -702,18 +702,19 @@ const logMtime = (sessionDir) => {
 };
 
 /**
- * Record that a continue is still owed. kind 'trim' (the default): the trim's continue; the log's
- * mtime, taken now, tells later runs whether anyone resumed the session since. kind 'stop' or
- * 'restart': a stop or restart resume whose turn failed for a missing sign-in, with its own text.
- * The runtime writes to the log by itself as it unloads and reloads the session, so those are
- * cleared only by a real turn after `since` (workedSince), not by any write.
+ * Record that a continue is still owed. kind 'trim' (the default): the trim's continue. kind 'stop'
+ * or 'restart': a stop or restart resume whose turn failed for a missing sign-in, with its own text.
+ * Every record is cleared only by a real turn after `since` (workedSince), not by any write: the
+ * runtime writes to the log by itself as it unloads and reloads the session (session.resume,
+ * sessionEnd, session.shutdown), and such writes used to clear a continue nothing had delivered.
+ * log_mtime_ms is kept for records written before `since` existed, which keep the old test.
  * @param {any} cfg @param {any} log
  * @param {{ ahpSession: string, sessionDir: string, trimmedAt: string, reason?: string, forced?: boolean, kind?: 'trim' | 'stop' | 'restart', text?: string | null }} o
  */
 export function recordPendingContinue(cfg, log, { ahpSession, sessionDir, trimmedAt, reason = 'not delivered', forced = false, kind = 'trim', text = null }) {
   /** @type {any} */
-  const p = { ahp_session: ahpSession, session_dir: sessionDir, trimmed_at: trimmedAt, reason, forced, log_mtime_ms: logMtime(sessionDir), tries: 0, gave_up: false };
-  if (kind !== 'trim') Object.assign(p, { kind, text, since: nowIso(), tries: 1 });
+  const p = { ahp_session: ahpSession, session_dir: sessionDir, trimmed_at: trimmedAt, reason, forced, log_mtime_ms: logMtime(sessionDir), since: new Date().toISOString(), tries: 0, gave_up: false };
+  if (kind !== 'trim') Object.assign(p, { kind, text, tries: 1 });
   writeJsonAtomic(cfg.pendingContinueFile, p);
   const why = reason === 'auth' ? 'failed because the host has no Copilot sign-in' : 'was not delivered';
   log.warn(`the continue after the ${PENDING_WHAT[kind] ?? 'trim'} ${why}; recorded it in ${cfg.pendingContinueFile} for the next runs`);
@@ -789,7 +790,7 @@ export async function maybePendingContinue(cfg, log, io) {
   const r = await send(p.ahp_session, text, p.session_dir);
   log.info(`pending continue try ${tries + 1}: ${r.ok ? 'ok' : 'failed'}: ${r.detail}`);
   // A turn started from here is not a hand resume: work is counted only after the new `since`.
-  const since = Number.isFinite(sinceMs) ? { since: nowIso() } : {};
+  const since = Number.isFinite(sinceMs) ? { since: new Date().toISOString() } : {};
   if (!r.ok) {
     // A failed attempt can still load the session and write to its log; that is not a hand resume.
     writeJsonAtomic(file, { ...p, tries: tries + 1, last_try: nowIso(), log_mtime_ms: logMtime(p.session_dir), ...since });
