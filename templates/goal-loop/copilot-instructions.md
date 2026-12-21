@@ -12,6 +12,28 @@ Working the issue queue? Then you must be the Orchestrator agent. If you are not
 - **A subagent's finding is a hypothesis**, including a negative one. Confirm it before you design on it.
 - **A number without a measurement is a guess.** Say which numbers you measured.
 
+## When the loop itself slows down
+
+Every gate receipt records the host's memory, the worker count and how the run compares with earlier passing runs. The gate prints a warning when a run is much slower than usual, ran with fewer workers than usual, or started with little memory. Treat a warning, or a pattern such as timeouts, tests that fail in the gate but pass alone, or tools that start slowly, as a problem to diagnose. Don't keep retrying past it.
+
+1. **Compare the receipts.** When did durations, worker counts and available memory start to change? What changed then: commits, dependencies, tools, settings?
+2. **Measure the host before you blame the code**: memory and commit charge, the processes that hold it, how long a trivial process takes to start. If no process accounts for the memory, the operating system or a driver may be holding it.
+3. **Search for public reports** of the symptom with the exact OS version and build. Say what you found, and whether the vendor confirmed it. Check whether an update that fixes it is available or waiting to install before you propose a workaround.
+4. **Read only.** Never change system settings, install updates, restart the machine or stop processes you did not start: those are the human's.
+5. **Write it up as a decision** (below), then carry on with work the problem does not block.
+
+## Asking the human for a decision
+
+When a step needs the human (an issue parked after the round cap, an escalation, a host problem), write one comment, or one handoff entry, with:
+
+- **Verified:** what you measured or ran, how, and when.
+- **Inferred:** what you conclude from it, and how sure you are.
+- **Options:** two to four, each with its cost and what it changes.
+- **Recommendation:** the option you would take, and why.
+- **Decision needed:** the exact question, in one sentence.
+
+Then continue with independent work. Don't wait idle for the answer.
+
 ## Tests: focused checks and the gate
 
 - **Focused tests** are the tests for the code you changed and its immediate callers. The Builder runs them while working; the Orchestrator runs them once more on the frozen candidate. They are fast and frequent.
