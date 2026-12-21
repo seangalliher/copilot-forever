@@ -92,6 +92,14 @@ export function resolveGoalLoopConfig(raw = {}, { allowSameFamily = false, detec
   const prefix = cfg.agents?.namePrefix;
   if (typeof prefix !== 'string' || !/^[A-Za-z0-9 ._-]{0,30}$/.test(prefix)) p.push('agents.namePrefix must be up to 30 letters, digits, spaces, dots, dashes or underscores (it can be empty)');
   if (typeof cfg.gate.command !== 'string' || !cfg.gate.command.trim()) p.push('gate.command must be the repository\'s full test command');
+  const gw = cfg.gate.workers;
+  if (gw !== undefined) {
+    if (typeof gw !== 'object' || gw === null || Array.isArray(gw) || ['max', 'memoryPerWorkerMB'].some((k) => gw[k] !== undefined && !(Number.isInteger(gw[k]) && gw[k] >= 1)) || (gw.reserveMB !== undefined && !(Number.isInteger(gw.reserveMB) && gw.reserveMB >= 0))) {
+      p.push('gate.workers must be an object whose max and memoryPerWorkerMB are positive integers and reserveMB a non-negative integer');
+    }
+  } else if (typeof cfg.gate.command === 'string' && cfg.gate.command.includes('{workers}')) {
+    p.push('gate.command uses {workers}, so gate.workers must be set');
+  }
   for (const k of ['firstRoundMinutes', 'deltaRoundMinutes']) if (!Number.isInteger(cfg.review?.[k]) || cfg.review[k] < 1) p.push(`review.${k} must be a positive integer`);
   if (!Number.isInteger(cfg.commands?.timeoutMinutes) || cfg.commands.timeoutMinutes < 1) p.push('commands.timeoutMinutes must be a positive integer');
   const bp = cfg.buildPrompts;

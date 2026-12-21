@@ -188,6 +188,91 @@ test('gate: dry-run, no commit, bad label, missing command', () => {
   } finally { rm(e.d); }
 });
 
+test('gate: the receipt records host evidence, and no trend until three earlier passing runs', () => {
+  const { d } = gateRepo();
+  try {
+    assert.equal(gate(d, '--label', 'h').status, 0);
+    const rc = receipt(d, 'h');
+    assert.equal(rc.workers, null, 'no worker count without gate.workers');
+    assert.equal(rc.commandRun, undefined, 'commandRun only when it differs from command');
+    assert.equal(rc.host.platform, process.platform);
+    assert.ok(rc.host.totalMemMB > 0 && rc.host.cpus > 0);
+    for (const s of [rc.host.start, rc.host.end]) {
+      assert.ok(s.availableMemMB > 0);
+      if (process.platform === 'win32') {
+        assert.ok(s.commitPercent > 0 && s.commitPercent <= 100, `commit charge should be read on Windows: ${s.commitPercent}`);
+      } else if (process.platform === 'linux') {
+        // Linux overcommits by default, so the commit charge can be above 100%.
+        assert.ok(Number.isFinite(s.commitPercent) && s.commitPercent > 0, `commit charge should be read on Linux: ${s.commitPercent}`);
+      } else {
+        assert.equal(s.commitPercent, null);
+      }
+    }
+    assert.ok(rc.host.minAvailableMemMB <= rc.host.start.availableMemMB);
+    assert.equal(rc.trend, null);
+    assert.ok(Array.isArray(rc.warnings));
+    // Two earlier passing runs are still not enough for a trend.
+    assert.equal(gate(d, '--label', 'h2').status, 0);
+    assert.equal(receipt(d, 'h2').trend, null, 'one earlier run: no trend');
+    assert.equal(gate(d, '--label', 'h3').status, 0);
+    assert.equal(receipt(d, 'h3').trend, null, 'two earlier runs: no trend');
+  } finally { rm(d); }
+});
+
+test('gate: gate.workers sizes the worker count, passes it as {workers} and GATE_WORKERS, and warns when it falls', () => {
+  const { d, g } = gateRepo("console.log(`argv=${process.argv[2]} env=${process.env.GATE_WORKERS}`); console.log('3 tests passed')");
+  try {
+    const cfgFile = path.join(d, '.goal-loop', 'config.json');
+    fs.writeFileSync(cfgFile, JSON.stringify({ gate: { command: 'node t.js {workers}', timeoutMinutes: 1, workers: { max: 3, memoryPerWorkerMB: 1, reserveMB: 0 } } }));
+    g('add', '.goal-loop/config.json');
+    g('commit', '-q', '-m', 'workers');
+    // Three earlier passing runs of the same command that had 8 workers.
+    const dir = path.join(d, '.goal-loop', 'receipts');
+    fs.mkdirSync(dir, { recursive: true });
+    for (const i of [1, 2, 3]) {
+      fs.writeFileSync(path.join(dir, `old-${i}.json`), JSON.stringify({ result: 'pass', command: 'node t.js {workers}', durationSeconds: 100, workers: 8, finishedAt: `2026-01-0${i}T00:00:00.000Z` }));
+    }
+    const r = gate(d, '--label', 'w');
+    assert.equal(r.status, 0, r.stdout + r.stderr);
+    const rc = receipt(d, 'w');
+    assert.equal(rc.workers, 3);
+    assert.equal(rc.command, 'node t.js {workers}');
+    assert.equal(rc.commandRun, 'node t.js 3');
+    assert.match(fs.readFileSync(path.join(d, rc.log), 'utf8'), /argv=3 env=3/);
+    assert.deepEqual({ runs: rc.trend.runs, medianSeconds: rc.trend.medianSeconds, medianWorkers: rc.trend.medianWorkers }, { runs: 3, medianSeconds: 100, medianWorkers: 8 });
+    assert.ok(rc.warnings.some((w) => /fewer workers than usual: 3 against a median of 8/.test(w)), rc.warnings.join('\n'));
+    assert.match(r.stdout, /gate: warning: fewer workers/);
+    assert.equal(gate(d, '--verify', 'w').status, 0, 'verify compares the configured command, not the expanded one');
+    // Too little memory for even one worker's share: the count falls to 1 (macOS always uses max).
+    fs.writeFileSync(cfgFile, JSON.stringify({ gate: { command: 'node t.js {workers}', timeoutMinutes: 1, workers: { max: 3, memoryPerWorkerMB: 1000000000, reserveMB: 0 } } }));
+    g('add', '.goal-loop/config.json');
+    g('commit', '-q', '-m', 'huge per-worker memory');
+    assert.equal(gate(d, '--label', 'w1').status, 0);
+    const expected = process.platform === 'darwin' ? 3 : 1;
+    assert.equal(receipt(d, 'w1').workers, expected);
+    assert.equal(receipt(d, 'w1').commandRun, `node t.js ${expected}`);
+  } finally { rm(d); }
+});
+
+test('gate: a bad gate.workers, or {workers} without it, is a config error', () => {
+  const { d } = gateRepo();
+  try {
+    const cfgFile = path.join(d, 'other.json');
+    for (const workers of [{ max: 0 }, [], 4]) {
+      fs.writeFileSync(cfgFile, JSON.stringify({ gate: { command: 'node t.js', workers } }));
+      assert.equal(gate(d, '--label', 'x', '--config', 'other.json').status, 2, JSON.stringify(workers));
+    }
+    fs.writeFileSync(cfgFile, JSON.stringify({ gate: { command: 'node t.js {workers}' } }));
+    const r = gate(d, '--label', 'x', '--config', 'other.json');
+    assert.equal(r.status, 2);
+    assert.match(r.stderr, /gate.workers is not set/);
+  } finally { rm(d); }
+  assert.throws(() => resolveGoalLoopConfig({ gate: { command: 'npm test', workers: { memoryPerWorkerMB: -1 } } }), /gate.workers/);
+  assert.throws(() => resolveGoalLoopConfig({ gate: { command: 'npm test', workers: [] } }), /gate.workers/);
+  assert.throws(() => resolveGoalLoopConfig({ gate: { command: 'npm test -- -j {workers}' } }), /gate.workers must be set/);
+  assert.doesNotThrow(() => resolveGoalLoopConfig({ gate: { command: 'npm test -- -j {workers}', workers: { max: 8 } } }));
+});
+
 // ---- config and templates -------------------------------------------------------------------
 test('model families', () => {
   assert.equal(modelFamily('claude-sonnet-5.5'), 'anthropic');
