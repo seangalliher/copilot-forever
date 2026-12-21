@@ -6,7 +6,8 @@
 //                             runs a fake AHP server on P, starts a fake copilot-runtime child that
 //                             holds the session lock, prints a banner containing the token, and
 //                             records its environment and received turns in the state folder;
-//                             while the state has work: true, a busy child runs under it.
+//                             while the state has work: true, a busy child runs under it;
+//                             state.chat overrides the chat snapshot (backgroundWork, say).
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -41,7 +42,7 @@ if (args[0] === '--version') {
   const s = read();
   const dir = path.dirname(stateFile);
   const server = await startFakeAhp({
-    port, token, sessionUri: s.ahpSession, workingDirectories: [s.repoUri], behavior: s.ahpBehavior,
+    port, token, sessionUri: s.ahpSession, workingDirectories: [s.repoUri], behavior: s.ahpBehavior, chat: s.chat,
     onTurn: (a) => {
       fs.appendFileSync(path.join(dir, 'received.jsonl'), JSON.stringify(a) + '\n');
       // state.turnEvents ('auth' | 'working' | ...): what the accepted turn writes to the session log.

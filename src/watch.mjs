@@ -23,17 +23,17 @@
 // --dry-run:  every check runs; nothing is written, stopped, trimmed, started or sent.
 import fs from 'node:fs';
 import path from 'node:path';
-import { continueSession, connect, findSessionUri } from './ahp.mjs';
+import { chatBackgroundWork, continueSession, connect, findSessionUri } from './ahp.mjs';
 import { continueMessage } from './config.mjs';
 import { busyProcesses, compactionSummaryHead, forcedContinueText, forcedHandoffNote, logSize, maybeEscalate, withTrimStatus } from './escalate.mjs';
-import { agentPs, activeRepoSessions, findStandaloneHost, readToken, startHost, stopHost } from './host.mjs';
-import { tailEvents } from './logtail.mjs';
+import { agentPs, activeRepoSessions, findStandaloneHost, foreignPortHolder, portHeldText, readToken, startHost, stopHost } from './host.mjs';
+import { readEvent, scanBack, tailEvents } from './logtail.mjs';
 import { notify } from './notify.mjs';
 import { analyze, readSessionEvents, sessionFiles } from './report.mjs';
-import { maybeResume, maybeStallResume } from './resume.mjs';
+import { authAdvice, isAuthMissing, maybeResume, maybeStallResume, workLabels } from './resume.mjs';
 import { isListening, onRun, pidAlive, processTable } from './proc.mjs';
 import { checkSchema, readEvents } from './schema.mjs';
-import { checkVersions, cleanShutdownAfterRequest, findOrphanedSession, findSession, notIdleReason, readFirstEvent, sharedSessions, staleHostStatus } from './session.mjs';
+import { checkVersions, cleanShutdownAfterRequest, findOrphanedSession, findSession, lastModelChange, notIdleReason, readFirstEvent, sharedSessions, staleHostStatus } from './session.mjs';
 import { maybeRestartResume, maybeStopResume, workedSince } from './stop.mjs';
 import { findCut, trimSession } from './trim.mjs';
 import { exists, mib, nowIso, readJson, samePath, sleep, stampUtc, vscodeFileUri, writeJsonAtomic } from './util.mjs';
@@ -58,19 +58,79 @@ export function takeLock(file) {
 /**
  * Notify once per stale episode (keyed by the log's mtime) when the host still lists the session
  * as running although its last turn ended long ago. A stale status blocks trims and resumes, and
- * the watcher never overrides the host, so a person has to clear it (Stop in the chat).
+ * the watcher never overrides the host, so a person may have to clear it (Stop in the chat).
  * Seen on a real host: a requested trim waited over 2 hours on one.
+ * Not while the chat has live background work (backgroundWork: the host's list, src/ahp.mjs): seen
+ * on a real machine with the same design, the agent ended its turn on purpose to wait on a long test
+ * gate in a background shell, the notice fired, and its advice (press Stop) would have killed the
+ * gate. When the list cannot be read, the notice still goes out and says to check for such work first.
+ * @param {any} cfg @param {any} log
+ * @param {{ hostInfo: any, session: any, dryRun?: boolean, requested?: boolean, notify: (title: string, body: string) => Promise<any>,
+ *   now?: number, backgroundWork?: () => Promise<any[] | null> }} o
  */
-export async function maybeNotifyStale(cfg, log, { hostInfo, session, dryRun = false, requested = false, notify: send, now = Date.now() }) {
+export async function maybeNotifyStale(cfg, log, { hostInfo, session, dryRun = false, requested = false, notify: send, now = Date.now(), backgroundWork = undefined }) {
   const stale = staleHostStatus(cfg, hostInfo, session, now);
   if (!stale) return { state: 'ok' };
   const key = new Date(stale.logMtimeMs).toISOString();
   try { if (readJson(cfg.staleStateFile).log_mtime === key) return { state: 'already-notified', ...stale }; } catch { /* none yet */ }
+  const work = backgroundWork ? await backgroundWork() : null;
+  if (work?.length) {
+    log.info(`stale host check: the host lists the session as running and its last turn ended ${stale.quietMinutes} min ago, but background work is live (${workLabels(work)}); the agent is waiting on it, not stuck`);
+    return { state: 'background-work', work, ...stale };
+  }
   log.warn(`stale host status: the host lists the session as running, but its last turn ended and the log has been quiet ${stale.quietMinutes} min`);
   if (dryRun) return { state: 'would-notify', ...stale };
   writeJsonAtomic(cfg.staleStateFile, { log_mtime: key, notified_at: nowIso() });
-  await send('Agent host status stuck', `The host still lists the session as running, but its last turn ended ${stale.quietMinutes} min ago. ${requested ? 'A requested log trim is waiting on it. ' : ''}Open the chat. If it shows as running with no question or background work pending, press Stop.`);
+  const checked = Array.isArray(work) ? 'The host lists no background work for the chat. ' : 'The watcher could not check for background work. ';
+  await send('Agent host status stuck?', `The host still lists the session as running, but its last turn ended ${stale.quietMinutes} min ago. ${requested ? 'A requested log trim is waiting on it. ' : ''}${checked}An agent can end its turn on purpose to wait on background work (a long test run in a background shell, a background subagent), and Stop would end that work. Open the chat and check first: only if it shows as running with no question, background shell, subagent or other work pending, press Stop.`);
   return { state: 'notified', ...stale };
+}
+
+/**
+ * Notify once per model change when the main session's model changed (lastModelChange), away from
+ * copilot.expectedModel when it is set. Seen on a real machine with the same design: a
+ * content-policy refusal made Copilot fall back to an older model by itself, and nothing noticed.
+ * The watcher changes nothing about the session. A change older than 24 hours is not reported (the
+ * first run after an install, say).
+ * @param {any} cfg @param {any} log
+ * @param {{ session: { dir: string }, dryRun?: boolean, notify: (title: string, body: string) => Promise<any>, now?: number }} o
+ */
+export async function maybeNotifyModelChange(cfg, log, { session, dryRun = false, notify: send, now = Date.now() }) {
+  // A busy session writes thousands of events between two runs: scan back for the last real change,
+  // parsing only model-change lines, so a large log costs no memory.
+  const ch = scanBack(path.join(session.dir, 'events.jsonl'), 256 * 1048576, (fd, r, type) => (type === 'session.model_change' ? (lastModelChange([readEvent(fd, r)]) ?? undefined) : undefined)) ?? null;
+  if (!ch) return { state: 'none' };
+  const expected = cfg.copilot.expectedModel;
+  if (expected && ch.to === expected) return { state: 'expected', change: ch };
+  if (now - ch.atMs > 24 * 3600000) return { state: 'old', change: ch };
+  const key = ch.id ?? `${ch.atMs}:${ch.to}`;
+  try { if (readJson(cfg.modelStateFile).key === key) return { state: 'already-notified', change: ch }; } catch { /* none yet */ }
+  const at = new Date(ch.atMs).toISOString().slice(0, 16).replace('T', ' ') + 'Z';
+  log.warn(`model change: the session's model changed from ${ch.from} to ${ch.to} at ${at}${ch.source ? ` (source ${ch.source})` : ''}${expected ? `; expected ${expected}` : ''}`);
+  if (dryRun) return { state: 'would-notify', change: ch };
+  writeJsonAtomic(cfg.modelStateFile, { key, notified_at: nowIso() });
+  await send('Agent model changed', `The session's model changed from ${ch.from} to ${ch.to} at ${at}${expected ? ` (expected: ${expected})` : ''}. Copilot can fall back to another model by itself, after a content-policy refusal for instance. The watcher changed nothing; if you did not make this change, pick the model again in the chat.`);
+  return { state: 'notified', change: ch };
+}
+
+/**
+ * Notify once per holder when the host's port is held by something that is not the host
+ * (foreignPortHolder, src/host.mjs). held: already looked up, or undefined to look it up here.
+ * The holder is never killed.
+ * @param {any} cfg @param {any} log
+ * @param {{ held?: any, dryRun?: boolean, notify: (title: string, body: string) => Promise<any> }} o
+ */
+export async function maybeNotifyPortHeld(cfg, log, { held = undefined, dryRun = false, notify: send }) {
+  const h = held === undefined ? await foreignPortHolder(cfg, { noHostIsForeign: true }).catch(() => null) : held;
+  if (!h) return { state: 'ok' };
+  const text = portHeldText(cfg, h);
+  const key = `${h.pid}:${h.alive}`;
+  try { if (readJson(cfg.portHeldStateFile).key === key) return { state: 'already-notified', held: h }; } catch { /* none yet */ }
+  log.error(text);
+  if (dryRun) return { state: 'would-notify', held: h };
+  writeJsonAtomic(cfg.portHeldStateFile, { key, notified_at: nowIso() });
+  await send('Agent host port held by another process', `${text[0].toUpperCase()}${text.slice(1)}`);
+  return { state: 'notified', held: h };
 }
 
 export function statusObject(cfg, session, ahpSession, sizeBytes) {
@@ -211,7 +271,17 @@ async function watchInner(cfg, log, { dryRun, force, timer = runTimer() }) {
   if (!hostInfo) {
     if (request) log.info(`trim requested but no standalone host on port ${cfg.host.port} is running; nothing done`);
     else if (dryRun) log.info(`no standalone host on port ${cfg.host.port}`);
-    return { state: 'no-host' };
+    // No host, yet the port listens: something else may hold it, and then the host cannot start.
+    let port = { state: 'not-listening' };
+    if (await isListening(cfg.host.port)) {
+      try {
+        port = await maybeNotifyPortHeld(cfg, log, { dryRun, notify: (title, body) => notify(cfg, log, title, body) });
+      } catch (e) {
+        log.warn(`port holder check failed: ${e.message}`);
+        port = { state: 'error' };
+      }
+    }
+    return { state: 'no-host', port };
   }
   const hostPid = Number(hostInfo.host.pid);
   // Before the session lookup: after a host restart the trimmed session holds no runtime lock until
@@ -278,12 +348,29 @@ async function watchInner(cfg, log, { dryRun, force, timer = runTimer() }) {
   st.cost_warning = cost.warning ?? null;
   if (dryRun) log.info(`status would be: ${JSON.stringify(st)}`);
   else writeJsonAtomic(cfg.files.status, st);
+  // The chat's live background work as the host lists it, or null when it cannot be read.
+  const backgroundWork = async () => {
+    if (!ahpSession) return null;
+    try {
+      return await chatBackgroundWork({ port: cfg.host.port, token: readToken(cfg), sessionUri: ahpSession });
+    } catch (e) {
+      log.warn(`could not read the chat's background work: ${e.message}`);
+      return null;
+    }
+  };
   let stale;
   try {
-    stale = await maybeNotifyStale(cfg, log, { hostInfo, session, dryRun, requested: !!request, notify: (title, body) => notify(cfg, log, title, body) });
+    stale = await maybeNotifyStale(cfg, log, { hostInfo, session, dryRun, requested: !!request, notify: (title, body) => notify(cfg, log, title, body), backgroundWork });
   } catch (e) {
     log.warn(`stale host check failed: ${e.message}`);
     stale = { state: 'error' };
+  }
+  let model;
+  try {
+    model = await maybeNotifyModelChange(cfg, log, { session, dryRun, notify: (title, body) => notify(cfg, log, title, body) });
+  } catch (e) {
+    log.warn(`model change check failed: ${e.message}`);
+    model = { state: 'error' };
   }
   // A request written while this run worked: trim now rather than spend the run on other checks.
   const requestedNow = () => {
@@ -293,7 +380,7 @@ async function watchInner(cfg, log, { dryRun, force, timer = runTimer() }) {
     return !!request;
   };
   const io = {
-    hostInfo, session, ahpSession, dryRun,
+    hostInfo, session, ahpSession, dryRun, backgroundWork,
     send: (text) => sendContinue(cfg, log, ahpSession, text, { sessionDir: session.dir }),
     notify: (title, body) => notify(cfg, log, title, body),
     outcome: (sinceMs) => checkTurn(cfg, log, session.dir, sinceMs),
@@ -317,7 +404,7 @@ async function watchInner(cfg, log, { dryRun, force, timer = runTimer() }) {
     const stall = SENT.includes(resume.state) ? { state: 'skipped' } : await maybeStallResume(cfg, log, io);
     timer.mark('stop resume check');
     const stop = SENT.includes(resume.state) || SENT.includes(stall.state) ? { state: 'skipped' } : await stopCheck(cfg, log, io);
-    return { state: 'orphaned', status: st, restart, resume, stall, stop, stale, shared, pending };
+    return { state: 'orphaned', status: st, restart, resume, stall, stop, stale, shared, pending, model };
   }
 
   checks: if (!requestedNow()) {
@@ -347,7 +434,7 @@ async function watchInner(cfg, log, { dryRun, force, timer = runTimer() }) {
       escalate = { state: 'error' };
     }
     if (escalate.force?.state === 'trimmed') return { ...escalate.force.result, escalate, stale, shared };
-    return { state: 'status', status: st, resume, stall, stop, stale, shared, pending, escalate, cost };
+    return { state: 'status', status: st, resume, stall, stop, stale, shared, pending, escalate, cost, model };
   }
 
   // ---- trim run ------------------------------------------------------------------------------
@@ -535,7 +622,13 @@ async function performTrim(cfg, log, { hostPid, session, ahpSession, pending, fo
   } catch (e) {
     log.error(`host start failed: ${e.message}`);
   }
-  if (!up) up = await isListening(cfg.host.port);
+  // A port that listens is not a host that runs: a dead host's inherited socket can hold it.
+  let held = null;
+  if (!up) {
+    held = await foreignPortHolder(cfg).catch(() => null);
+    if (held) await maybeNotifyPortHeld(cfg, log, { held, notify: (title, body) => notify(cfg, log, title, body) });
+    else up = await isListening(cfg.host.port);
+  }
 
   if (!forced) archiveRequest(cfg, trim ? '' : 'failed');
   if (trim) {
@@ -581,7 +674,7 @@ async function performTrim(cfg, log, { hostPid, session, ahpSession, pending, fo
   } else if (owed && authFail) {
     await notify(cfg, log, `${what} (${sizes}) but not resumed: Copilot sign-in missing`, authAdvice(cfg));
   } else if (owed) {
-    await notify(cfg, log, `${what} (${sizes}): continue pending`, `The automatic continue did not go through (${up ? lastDetail : 'the host is not listening'}). ${retry}`);
+    await notify(cfg, log, `${what} (${sizes}): continue pending`, `The automatic continue did not go through (${up ? lastDetail : held ? `port ${cfg.host.port} is held by process ${held.pid}, not the host` : 'the host is not listening'}). ${retry}`);
   } else if (trim && up) {
     await notify(cfg, log, `${what} (${sizes}): resume needed`, `The automatic continue failed (${lastDetail}). Open the session and send: continue from the latest handoff addendum.`);
   } else {
@@ -598,12 +691,15 @@ async function performTrim(cfg, log, { hostPid, session, ahpSession, pending, fo
 // and resumed", network resume rightly skipped an auth error, and the agent sat idle for 12 hours.
 // So after every accepted continue, the log is read for the turn's first outcome.
 
-export const AUTH_MISSING = /No GitHub OAuth token|Copilot HMAC key|not signed in to GitHub|no Copilot token/i;
+// A missing sign-in is matched on the message ("No GitHub OAuth token ...", "This session is not
+// signed in") and on the error's type and code (authentication, no_account): src/resume.mjs.
+export { AUTH_MISSING } from './resume.mjs';
 const WORKING = new Set(['assistant.message', 'tool.execution_start', 'assistant.reasoning']);
 /**
  * The turn's first outcome among log lines with a timestamp at or after sinceMs: 'working' (the
  * model answered or a tool started), 'auth' (a session.error saying the host has no Copilot
- * sign-in), 'error' (any other session.error), or null (neither yet).
+ * sign-in, by message, type or code: isAuthMissing), 'error' (any other session.error), or null
+ * (neither yet).
  * @param {Array<string | any>} lines log lines, or events already parsed
  * @param {number} sinceMs
  * @returns {{ outcome: 'working'|'auth'|'error', detail: string } | null}
@@ -620,7 +716,7 @@ export function classifyTurn(lines, sinceMs) {
     if (WORKING.has(e.type)) return { outcome: 'working', detail: e.type };
     if (e.type === 'session.error') {
       const msg = String(e.data?.message ?? '');
-      return { outcome: AUTH_MISSING.test(msg) ? 'auth' : 'error', detail: msg.slice(0, 200) || 'session.error' };
+      return { outcome: isAuthMissing(e.data) ? 'auth' : 'error', detail: msg.slice(0, 200) || 'session.error' };
     }
   }
   return null;
@@ -694,11 +790,6 @@ async function checkTurn(cfg, log, sessionDir, sinceMs) {
   return r;
 }
 
-function authAdvice(cfg) {
-  const hours = Math.round((cfg.watch.pendingContinueAuthMaxTries * cfg.watch.intervalMinutes) / 60);
-  return `The restarted agent host has no Copilot sign-in yet. Open VS Code: it reconnects to the host and passes your sign-in. The watcher retries the continue every ${cfg.watch.intervalMinutes} minutes for up to ${hours} h.`;
-}
-
 // ---- cost check ---------------------------------------------------------------------------------
 // A run where one role quietly eats the budget only shows in the report afterwards (2026-11: the
 // Architect took 7h46m of 10h14m of agent time, and nobody saw it until the run was over). So the
@@ -748,12 +839,14 @@ const logMtime = (sessionDir) => {
 /**
  * Record that a continue is still owed. kind 'trim' (the default): the trim's continue. kind 'stop'
  * or 'restart': a stop or restart resume whose turn failed for a missing sign-in, with its own text.
+ * kind 'auth': a last turn that failed for a missing sign-in with no continue of the watcher's behind
+ * it (src/resume.mjs, maybeResume), with its own text.
  * Every record is cleared only by a real turn after `since` (workedSince), not by any write: the
  * runtime writes to the log by itself as it unloads and reloads the session (session.resume,
  * sessionEnd, session.shutdown), and such writes used to clear a continue nothing had delivered.
  * log_mtime_ms is kept for records written before `since` existed, which keep the old test.
  * @param {any} cfg @param {any} log
- * @param {{ ahpSession: string, sessionDir: string, trimmedAt: string, reason?: string, forced?: boolean, kind?: 'trim' | 'stop' | 'restart', text?: string | null }} o
+ * @param {{ ahpSession: string, sessionDir: string, trimmedAt: string, reason?: string, forced?: boolean, kind?: 'trim' | 'stop' | 'restart' | 'auth', text?: string | null }} o
  */
 export function recordPendingContinue(cfg, log, { ahpSession, sessionDir, trimmedAt, reason = 'not delivered', forced = false, kind = 'trim', text = null }) {
   /** @type {any} */
@@ -765,7 +858,7 @@ export function recordPendingContinue(cfg, log, { ahpSession, sessionDir, trimme
   return p;
 }
 
-const PENDING_WHAT = { trim: 'trim', stop: 'unexplained stop', restart: 'host restart' };
+const PENDING_WHAT = { trim: 'trim', stop: 'unexplained stop', restart: 'host restart', auth: 'sign-in error' };
 
 export function pendingText(cfg, trimmedAt, forced = false) {
   const rel = path.relative(cfg.repoFolder, cfg.files.handoff).replace(/\\/g, '/');
@@ -794,7 +887,7 @@ export async function maybePendingContinue(cfg, log, io) {
     drop();
     return { state: 'unreadable' };
   }
-  const kind = p.kind === 'stop' || p.kind === 'restart' ? p.kind : 'trim';
+  const kind = p.kind === 'stop' || p.kind === 'restart' || p.kind === 'auth' ? p.kind : 'trim';
   const what = PENDING_WHAT[kind];
   const sinceMs = Date.parse(p.since);
   const mtime = logMtime(p.session_dir);
@@ -850,7 +943,7 @@ export async function maybePendingContinue(cfg, log, io) {
   }
   fs.rmSync(file, { force: true });
   if (kind === 'trim') await tell('Agent resumed after its log trim', `The continue after the ${p.trimmed_at} trim went through on a later try. No action needed.`);
-  else await tell(`Agent resumed after ${kind === 'stop' ? 'an unexplained stop' : 'a host restart'}`, 'The continue went through once the Copilot sign-in was back. No action needed.');
+  else await tell(`Agent resumed after ${{ stop: 'an unexplained stop', restart: 'a host restart', auth: 'a sign-in error' }[kind]}`, 'The continue went through once the Copilot sign-in was back. No action needed.');
   return { state: 'resumed', tries: tries + 1 };
 }
 

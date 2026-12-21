@@ -22,6 +22,10 @@ The author already checked that the change does what they intended. Repeating th
 
 When the budget runs out, stop and report what you checked and what you did not. A partial review that says so is better than a long one.
 
+## Properties, not scenarios
+
+The brief names properties that must hold for the consumer. Verify each one end to end, and say for each whether you verified it by running something, by reading, or not at all. A property the brief forgot is still in scope if the consumer depends on it.
+
 ## Method, in order of value
 
 1. **Render what the consumer receives**: print the value, run the command, load the page, call the endpoint. Not what the producer returns; what crosses the boundary.

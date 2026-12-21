@@ -234,3 +234,43 @@ export function spawnDetached(cmd, args, { env, cwd, logFd }) {
   child.unref();
   return child.pid;
 }
+
+/**
+ * PIDs that own a listening TCP socket on `port`, from `netstat -ano` output (Windows). A listening
+ * socket's remote address is 0.0.0.0:0 or [::]:0; matching on that instead of the state column
+ * works whatever language Windows prints the state in.
+ * @returns {number[]}
+ */
+export function parseNetstatListeners(text, port) {
+  const pids = new Set();
+  for (const line of String(text).split(/\r?\n/)) {
+    const m = /^\s*TCP\s+(\S+)\s+(\S+)\s+\S+\s+(\d+)\s*$/i.exec(line);
+    if (!m || !m[1].endsWith(`:${port}`) || !/^(0\.0\.0\.0:0|\[::\]:0|\*:\*)$/.test(m[2])) continue;
+    pids.add(Number(m[3]));
+  }
+  return [...pids];
+}
+
+/** PIDs in `ss -ltnpH` output (Linux without lsof): users:(("node",pid=123,fd=21)). */
+export function parseSsListeners(text) {
+  return [...new Set([...String(text).matchAll(/pid=(\d+)/g)].map((m) => Number(m[1])))];
+}
+
+/**
+ * The PID that owns the listening socket on localhost:`port`, or null when it cannot be told (no
+ * listener, or no tool that shows owners). Windows: `netstat -ano`, which names the PID that opened
+ * the socket even after that process died (a child that inherited the socket keeps it open).
+ * macOS/Linux: `lsof`, else `ss`.
+ * @returns {Promise<number | null>}
+ */
+export async function portOwner(port) {
+  if (isWindows) {
+    const r = await run(sys32('netstat.exe'), ['-ano'], { timeoutMs: 30000 });
+    return parseNetstatListeners(r.stdout, port)[0] ?? null;
+  }
+  const l = await run('lsof', ['-nP', `-iTCP:${port}`, '-sTCP:LISTEN', '-t'], { timeoutMs: 30000 });
+  const fromLsof = l.stdout.split('\n').map((x) => Number(x.trim())).find((n) => Number.isInteger(n) && n > 0);
+  if (fromLsof) return fromLsof;
+  const s = await run('ss', ['-ltnpH', `sport = :${port}`], { timeoutMs: 30000 });
+  return parseSsListeners(s.stdout)[0] ?? null;
+}

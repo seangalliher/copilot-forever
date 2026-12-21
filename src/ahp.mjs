@@ -52,6 +52,31 @@ export async function findSessionUri(client, repoFolder) {
 }
 
 /**
+ * The chat's live background work (shells and subagents still running, possibly started by an
+ * earlier turn) from the default chat's snapshot: `backgroundWork` in the chat state. Hosts list
+ * only active work and remove an entry once it ends. Read-only: subscribes, reads, shuts down.
+ * Returns the list ([] when none), or null when the host does not report the key (an older host).
+ * Throws when the host cannot be reached.
+ * @param {{ port: number, token: string, url?: string, sessionUri: string }} o
+ * @returns {Promise<any[] | null>}
+ */
+export async function chatBackgroundWork(o) {
+  if (!String(o.sessionUri ?? '').startsWith('ahp-session:/')) throw new Error(`not an AHP session URI: ${o.sessionUri}`);
+  const { client } = await connect(o);
+  try {
+    const { result: sres } = await client.subscribe(o.sessionUri);
+    const chatUri = /** @type {any} */ (sres?.snapshot?.state)?.defaultChat;
+    if (!chatUri) throw new Error('session has no default chat');
+    const { result: cres } = await client.subscribe(chatUri);
+    const c = /** @type {any} */ (cres?.snapshot?.state);
+    if (!c) throw new Error('no chat snapshot');
+    return Array.isArray(c.backgroundWork) ? c.backgroundWork : null;
+  } finally {
+    try { await client.shutdown(); } catch { /* closing anyway */ }
+  }
+}
+
+/**
  * Probe a session, or start a turn with `text` and wait until the agent visibly works on it.
  * @param {object} o
  * @param {number} o.port

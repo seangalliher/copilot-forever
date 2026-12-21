@@ -207,6 +207,27 @@ export function lastTurnAsked(file, maxBytes = 4 * 1048576) {
   }) ?? false;
 }
 
+/**
+ * The main session's last real model change in `events`: a session.model_change whose data names
+ * both newModel and previousModel, and they differ. Seen in real logs: a subagent's model change
+ * carries a top-level agentId (source "agent") and is skipped, as are the startup resolution (no
+ * previousModel) and changes of only the reasoning effort (newModel equal to previousModel).
+ * Assistant messages carry their own model per message (subagents included); they are not read.
+ * @returns {{ id: string | null, atMs: number, from: string, to: string, source: string | null } | null}
+ */
+export function lastModelChange(events) {
+  for (let i = events.length - 1; i >= 0; i--) {
+    const e = events[i];
+    if (e?.type !== 'session.model_change' || e.agentId) continue;
+    const d = e.data ?? {};
+    if (typeof d.newModel !== 'string' || typeof d.previousModel !== 'string' || !d.newModel || d.newModel === d.previousModel) continue;
+    const atMs = Date.parse(e.timestamp);
+    if (!Number.isFinite(atMs)) continue;
+    return { id: e.id ?? null, atMs, from: d.previousModel, to: d.newModel, source: typeof d.source === 'string' ? d.source : null };
+  }
+  return null;
+}
+
 const semver = (s) => {
   const m = /(\d+)\.(\d+)\.(\d+)/.exec(String(s ?? ''));
   return m ? { major: Number(m[1]), minor: Number(m[2]), patch: Number(m[3]), text: m[0] } : null;

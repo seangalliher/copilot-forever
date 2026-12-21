@@ -56,9 +56,10 @@ export function freePort() {
  * (2026-11-14): session.resume, subagent.selected, session.shutdown, session.resume, hook.start,
  * hook.end, then the turn's first outcome, all within 11 s of the send and with no user.message.
  * spanMs squeezes the 11 s into less, so a test's later turns are not older than these lines.
- * kind 'auth' ends with the missing-sign-in session.error, 'working' with the model's reasoning and
- * message, 'error' with another session.error, 'unknown' with nothing after the hooks.
- * @param {'auth'|'working'|'error'|'unknown'} kind
+ * kind 'auth' ends with the missing-sign-in session.error, 'no_account' with the other sign-in error
+ * ("This session is not signed in"), 'working' with the model's reasoning and message, 'error' with
+ * another session.error, 'unknown' with nothing after the hooks.
+ * @param {'auth'|'no_account'|'working'|'error'|'unknown'} kind
  */
 export function continueTurnLines(kind, startMs = Date.now(), spanMs = 11000) {
   const at = (s) => new Date(startMs + (s * spanMs) / 11).toISOString();
@@ -71,6 +72,9 @@ export function continueTurnLines(kind, startMs = Date.now(), spanMs = 11000) {
     ev(5, 'hook.start', { hookType: 'sessionStart' }, 2),
     ev(6, 'hook.end', { hookType: 'sessionStart' }, 3),
   ];
+  // The shape reported after an automatic trim restarted the host (type and code as reported; the
+  // exact field names of the code are assumed: the watcher reads code and errorCode).
+  if (kind === 'no_account') lines.push(ev(7, 'session.error', { errorType: 'authentication', code: 'no_account', message: 'This session is not signed in' }, 11));
   if (kind === 'auth') lines.push(ev(7, 'session.error', { errorType: 'error', message: 'Execution failed: InvalidArg, No GitHub OAuth token or Copilot HMAC key provided' }, 11));
   if (kind === 'error') lines.push(ev(7, 'session.error', { errorType: 'error', message: 'Execution failed: model overloaded' }, 11));
   if (kind === 'working') lines.push(ev(7, 'assistant.reasoning', { content: '...' }, 9), ev(8, 'assistant.message', { content: 'Resuming.' }, 10));

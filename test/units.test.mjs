@@ -307,7 +307,7 @@ test('watch: a stale host status notifies once per episode, and not in a dry run
     assert.equal((await maybeNotifyStale(cfg, logger(), io)).state, 'notified');
     assert.equal(sent.length, 1);
     assert.match(sent[0].body, /trim is waiting/);
-    assert.match(sent[0].body, /no question or background work pending, press Stop/);
+    assert.match(sent[0].body, /no question, background shell, subagent or other work pending, press Stop/);
     assert.equal((await maybeNotifyStale(cfg, logger(), io)).state, 'already-notified');
     assert.equal(sent.length, 1, 'once per episode');
     fs.utimesSync(file, t + 60, t + 60); // the log moved on, then went stale again: a new episode

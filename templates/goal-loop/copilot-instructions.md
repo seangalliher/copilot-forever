@@ -52,6 +52,7 @@ A command that hangs costs the whole loop its time. The limit is `commands.timeo
 
 - **Never `git add -A`, `git add .` or `git commit -a`.** Stage files by name, after reading `git status`.
 - **Deletion check before every commit.** Run `git diff --cached --stat` and `git diff --cached --diff-filter=D --name-only`. Every deleted file and every large removal must be intended by the issue. If not, unstage it and find out why.
+- **Brief a reviewer with properties to verify, not attack scenarios.** Say what the change claims, who consumes it, and what must hold for them. A list of attacks narrows the review to the author's own guesses.
 - **Review before every commit that changes code.** The Diff Reviewer (or, for a risky change, the Deep Reviewer) reviews the staged diff on a different model family from the one that wrote it. Repair its blockers before committing; do not commit a blocker and "fix it later". Its follow-ups go to the batch's follow-up issue.
 - Commit on a feature branch. Never push to the default branch, never force-push a shared branch, and never enable auto-merge.
 
