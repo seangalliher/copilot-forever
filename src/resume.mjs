@@ -12,10 +12,33 @@ import net from 'node:net';
 import path from 'node:path';
 import { tailEvents } from './logtail.mjs';
 import { notIdleReason } from './session.mjs';
-import { readJson, writeJsonAtomic } from './util.mjs';
+import { exists, readJson, writeJsonAtomic } from './util.mjs';
 
 export const NETWORK_PATTERN = /ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENETUNREACH|EHOSTUNREACH|dns error|\(Connect\)|timed out|socket hang up|network is unreachable|\b50[0234]\b|Bad Gateway|Service Unavailable|Gateway Timeout/i;
 export const EXCLUDE_PATTERN = /\b401\b|\b403\b|\b429\b|unauthori[sz]ed|forbidden|rate.?limit|quota|billing|content.?(filter|policy)|policy violation|cancel|abort/i;
+
+// A missing Copilot sign-in on the agent host. Seen as "No GitHub OAuth token or Copilot HMAC key
+// provided" (2026-11-14), and on a real machine with the same design as a session.error of type
+// authentication, code no_account, "This session is not signed in": after an automatic trim
+// restarted the host, every resume hit it, it was taken for an unrecognised error, and the lanes sat
+// idle for a day with nobody told. The message is matched, and so are the type and code fields where
+// the event carries them (code or errorCode). The type alone is not enough: an expired token can
+// also be typed `authentication`, and it keeps the ordinary error path.
+export const AUTH_MISSING = /No GitHub OAuth token|Copilot HMAC key|not signed in to GitHub|no Copilot token|This session is not signed in/i;
+const AUTH_CODES = new Set(['no_account']);
+
+/** Whether a session.error's data says the host has no Copilot sign-in. */
+export function isAuthMissing(data) {
+  if (!data || typeof data !== 'object') return false;
+  if (AUTH_MISSING.test(String(data.message ?? ''))) return true;
+  return [data.code, data.errorCode].some((v) => AUTH_CODES.has(String(v ?? '').toLowerCase()));
+}
+
+/** What to do about a missing sign-in, for every notification that reports one. */
+export function authAdvice(cfg) {
+  const hours = Math.round((cfg.watch.pendingContinueAuthMaxTries * cfg.watch.intervalMinutes) / 60);
+  return `The agent host has no Copilot sign-in ("This session is not signed in" or similar). Open VS Code and check that you are signed in to GitHub Copilot there: VS Code reconnects to the host and passes your sign-in. The watcher then sends the pending continue by itself; it retries every ${cfg.watch.intervalMinutes} minutes for up to ${hours} h.`;
+}
 
 // Event types that mean the session worked after the error (bookkeeping events don't count).
 const WORK_TYPES = new Set(['assistant.turn_start', 'user.message', 'assistant.message', 'tool.execution_start']);
@@ -32,8 +55,8 @@ export { tailEvents };
 
 /**
  * Whether the log alone warrants a resume.
- * @returns {{ error: any, reason: string | null, quiet?: boolean }} reason null = resume; quiet = a
- *   reason that will change on its own (not worth logging every run)
+ * @returns {{ error: any, reason: string | null, quiet?: boolean, auth?: boolean }} reason null = resume;
+ *   quiet = a reason that will change on its own (not worth logging every run); auth = a missing sign-in
  */
 export function resumeCandidate(events, { now = Date.now(), quietMinutes = 15 } = {}) {
   let i = events.length - 1;
@@ -41,6 +64,7 @@ export function resumeCandidate(events, { now = Date.now(), quietMinutes = 15 } 
   if (i < 0) return { error: null, reason: 'no error in the log tail', quiet: true };
   const error = events[i];
   if (events.slice(i + 1).some((e) => WORK_TYPES.has(e.type))) return { error, reason: 'the session has worked since the error', quiet: true };
+  if (isAuthMissing(error.data)) return { error, reason: 'the host has no Copilot sign-in (the pending continue retries once you sign in)', auth: true };
   const kind = classifyError(error.data?.message);
   if (kind === 'excluded') return { error, reason: 'not a network error (auth, quota, rate limit, policy or cancel)' };
   if (kind === 'unknown') return { error, reason: 'not a recognised network error' };
@@ -69,6 +93,12 @@ export function probe(host, port, timeoutMs) {
 /** When the error happened, as 'YYYY-MM-DD HH:MMZ'. */
 export const errorTime = (error) => new Date(error.timestamp).toISOString().slice(0, 16).replace('T', ' ') + 'Z';
 
+/** The continue owed after a turn failed for a missing sign-in (sent once the sign-in is back). */
+export function authResumeText(cfg, error) {
+  const rel = path.relative(cfg.repoFolder, cfg.files.handoff).replace(/\\/g, '/');
+  return `Continue. Your last turn failed at ${errorTime(error)} because the agent host had no Copilot sign-in, and the sign-in is back. Check where you were (git state, running work, the latest addendum in ${rel}) before resuming.`;
+}
+
 export function resumeText(cfg, error) {
   const at = errorTime(error);
   const rel = path.relative(cfg.repoFolder, cfg.files.handoff).replace(/\\/g, '/');
@@ -77,14 +107,18 @@ export function resumeText(cfg, error) {
 
 /**
  * One resume check, run by the watcher when no trim is requested.
+ * A last turn that failed for a missing Copilot sign-in is not resumed here: the continue is handed
+ * to the pending continue (owe, kind 'auth'), which retries it every run until the sign-in is back,
+ * and you are notified once.
  * @param {any} cfg
  * @param {import('./log.mjs').Logger} log
  * @param {{ hostInfo: any, session: any, ahpSession: string | null, dryRun?: boolean, now?: number,
  *   send: (text: string) => Promise<{ ok: boolean, detail: string }>,
- *   notify: (title: string, body: string) => Promise<unknown> }} o
+ *   notify: (title: string, body: string) => Promise<unknown>,
+ *   owe?: (o: { kind: 'auth', text: string, at: string }) => unknown }} o
  * @returns {Promise<{ state: string, [k: string]: any }>}
  */
-export async function maybeResume(cfg, log, { hostInfo, session, ahpSession, dryRun = false, now = Date.now(), send, notify }) {
+export async function maybeResume(cfg, log, { hostInfo, session, ahpSession, dryRun = false, now = Date.now(), send, notify, owe = undefined }) {
   const r = cfg.resume;
   if (!r.enabled) return { state: 'off' };
   const events = path.join(session.dir, 'events.jsonl');
@@ -98,6 +132,7 @@ export async function maybeResume(cfg, log, { hostInfo, session, ahpSession, dry
   st.recent = recent;
   const save = () => { if (!dryRun) writeJsonAtomic(cfg.resumeStateFile, st); };
 
+  if (c.auth) return authOwed(cfg, log, c.error, st, save, { dryRun, notify, owe, ahpSession });
   if (c.reason) {
     if (!c.quiet && !st.skip_logged) {
       log.info(`network resume: not resuming after error ${c.error.id}: ${c.reason}`);
@@ -141,6 +176,27 @@ export async function maybeResume(cfg, log, { hostInfo, session, ahpSession, dry
   log.info(`network resume try ${st.tries}: ${res.ok ? 'ok' : 'failed'}: ${res.detail}`);
   if (res.ok) await notify('Agent resumed after a network error', `It stopped at ${errorTime(c.error)}. No action needed.`);
   return { state: res.ok ? 'resumed' : 'resume-failed', tries: st.tries };
+}
+
+/**
+ * A last turn that failed for a missing sign-in: once per error, owe its continue to the pending
+ * continue and notify. Nothing while a continue is already owed: its own retries fail the same way
+ * and write new errors, which must not restart its count.
+ */
+async function authOwed(cfg, log, error, st, save, { dryRun, notify, owe, ahpSession }) {
+  if (exists(cfg.pendingContinueFile)) return { state: 'pending', reason: 'a continue is owed (the pending continue decides)' };
+  if (st.auth_owed) return { state: 'auth-owed' };
+  if (!ahpSession || !owe) {
+    if (!st.skip_logged) { log.warn('network resume: the last turn failed for a missing Copilot sign-in, but no AHP session URI is known to owe a continue to'); st.skip_logged = true; save(); }
+    return { state: 'skip', reason: 'missing sign-in, no AHP session URI' };
+  }
+  log.warn(`network resume: error ${error.id} says the agent host has no Copilot sign-in; ${dryRun ? 'would owe' : 'owing'} a continue to the pending continue and notifying`);
+  if (dryRun) return { state: 'would-owe' };
+  owe({ kind: 'auth', text: authResumeText(cfg, error), at: errorTime(error) });
+  st.auth_owed = true;
+  save();
+  await notify('Agent stopped: Copilot sign-in missing', `Its last turn failed at ${errorTime(error)}. ${authAdvice(cfg)}`);
+  return { state: 'auth-owed', owed: true };
 }
 
 // ---- stall resume ---------------------------------------------------------------------------
@@ -195,10 +251,16 @@ export function stallText(cfg, c) {
 
 /**
  * One stall check, run by the watcher when no trim is requested (after the network check).
- * Same options as maybeResume.
+ * Same options as maybeResume, plus backgroundWork: the chat's live background work as the host
+ * lists it (src/ahp.mjs, chatBackgroundWork), or null when it cannot tell. While any is listed, the
+ * agent is still waiting on work that will wake it, so no continue is sent.
+ * @param {any} cfg @param {import('./log.mjs').Logger} log
+ * @param {{ hostInfo: any, session: any, ahpSession: string | null, dryRun?: boolean, now?: number,
+ *   send: (text: string) => Promise<{ ok: boolean, detail: string }>, notify: (title: string, body: string) => Promise<unknown>,
+ *   backgroundWork?: () => Promise<any[] | null> }} io
  * @returns {Promise<{ state: string, [k: string]: any }>}
  */
-export async function maybeStallResume(cfg, log, { hostInfo, session, ahpSession, dryRun = false, now = Date.now(), send, notify }) {
+export async function maybeStallResume(cfg, log, { hostInfo, session, ahpSession, dryRun = false, now = Date.now(), send, notify, backgroundWork = undefined }) {
   const s = cfg.stall;
   if (!s.enabled) return { state: 'off' };
   const c = stallCandidate(tailEvents(path.join(session.dir, 'events.jsonl')), { now, quietMinutes: s.quietMinutes });
@@ -223,6 +285,12 @@ export async function maybeStallResume(cfg, log, { hostInfo, session, ahpSession
     return { state: 'gave-up' };
   }
   if (!ahpSession) { log.warn('stall resume: no AHP session URI known; cannot send continue'); return { state: 'no-ahp' }; }
+  const live = backgroundWork ? await backgroundWork() : null;
+  if (live?.length) {
+    const what = workLabels(live);
+    log.info(`stall resume: waiting (the host lists live background work: ${what})`);
+    return { state: 'wait', reason: `live background work: ${what}` };
+  }
 
   st.tries += 1;
   st.last_try = new Date(now).toISOString();
@@ -236,4 +304,10 @@ export async function maybeStallResume(cfg, log, { hostInfo, session, ahpSession
   const res = await send(text);
   log.info(`stall resume try ${st.tries}: ${res.ok ? 'ok' : 'failed'}: ${res.detail}`);
   return { state: res.ok ? 'resumed' : 'resume-failed', tries: st.tries };
+}
+
+/** "label (shell), label (subagent)" for up to three background work entries. */
+export function workLabels(work) {
+  const shown = work.slice(0, 3).map((w) => `${w?.label || w?.command || w?.id || 'unnamed'}${w?.kind ? ` (${w.kind})` : ''}`);
+  return `${shown.join(', ')}${work.length > 3 ? ` and ${work.length - 3} more` : ''}`;
 }

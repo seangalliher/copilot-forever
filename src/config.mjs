@@ -162,6 +162,10 @@ export const DEFAULTS = Object.freeze({
     supportedMajors: [1],
     // Known events.jsonl header schema versions (session.start data.version).
     knownLogVersions: [1],
+    // The model the session should run on, e.g. 'claude-sonnet-5.5'. The watcher notifies once per
+    // model change of the main session (session.model_change in the log; subagents ignored) away
+    // from it. null = notify on every change of the main session's model.
+    expectedModel: null,
   },
 });
 
@@ -245,6 +249,8 @@ export function validate(cfg) {
   if (typeof rs.enabled !== 'boolean') p.push('restart.enabled must be true or false');
   for (const k of ['quietMinutes', 'maxTries']) if (!isPosInt(rs[k]) || rs[k] < 1) p.push(`restart.${k} must be a positive integer`);
   if (typeof rs.text !== 'string' || !rs.text.trim()) p.push('restart.text must be non-empty');
+  const em = cfg.copilot.expectedModel;
+  if (em !== null && (typeof em !== 'string' || !em.trim())) p.push('copilot.expectedModel must be a model id or null');
   if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(cfg.instanceName)) p.push('instanceName may use letters, digits, . _ - (max 64)');
   return p;
 }
@@ -289,6 +295,8 @@ export function resolveConfig(raw, baseDir, file = null) {
   cfg.restartStateFile = path.join(cfg.stateDir, `restart-${cfg.instanceName}.json`);
   cfg.staleStateFile = path.join(cfg.stateDir, `stale-${cfg.instanceName}.json`);
   cfg.sharedStateFile = path.join(cfg.stateDir, `shared-${cfg.instanceName}.json`);
+  cfg.modelStateFile = path.join(cfg.stateDir, `model-${cfg.instanceName}.json`);
+  cfg.portHeldStateFile = path.join(cfg.stateDir, `port-held-${cfg.instanceName}.json`);
   cfg.pendingContinueFile = path.join(cfg.stateDir, `pending-continue-${cfg.instanceName}.json`);
   cfg.costStateFile = path.join(cfg.stateDir, `cost-${cfg.instanceName}.json`);
   cfg.trimDueStateFile = path.join(cfg.stateDir, `trim-due-${cfg.instanceName}.json`);

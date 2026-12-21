@@ -141,6 +141,32 @@ test('gate --verify fails after a new commit, a dirty tree or a changed command'
   } finally { rm(d); }
 });
 
+test('gate --verify --base fails when the base moved on since the gated commit', () => {
+  const { d, g } = gateRepo();
+  try {
+    g('branch', 'base-old');
+    assert.equal(gate(d, '--label', 'b').status, 0);
+    let v = gate(d, '--verify', 'b', '--base', 'base-old');
+    assert.equal(v.status, 0, v.stdout + v.stderr);
+    // The default branch moves on: a commit HEAD does not contain.
+    g('checkout', '-q', '-b', 'base-new');
+    fs.writeFileSync(path.join(d, 'other.txt'), 'x');
+    g('add', 'other.txt');
+    g('commit', '-q', '-m', 'moved');
+    g('checkout', '-q', 'main');
+    v = gate(d, '--verify', 'b', '--base', 'base-new');
+    assert.equal(v.status, 4);
+    assert.match(v.stderr, /the base moved: base-new/);
+    assert.equal(gate(d, '--verify', 'b', '--base', 'no-such-ref').status, 2);
+    assert.equal(gate(d, '--verify', 'b', '--base').status, 2, 'a missing ref is a usage error');
+    // Merging the moved base in makes a new commit, so the old receipt no longer matches HEAD.
+    g('merge', '-q', '--no-edit', 'base-new');
+    v = gate(d, '--verify', 'b', '--base', 'base-new');
+    assert.equal(v.status, 4);
+    assert.match(v.stderr, /receipt is for/);
+  } finally { rm(d); }
+});
+
 test('gate: dry-run, no commit, bad label, missing command', () => {
   const { d } = gateRepo();
   try {

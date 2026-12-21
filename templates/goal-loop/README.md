@@ -159,7 +159,11 @@ node .goal-loop/gate.mjs --label batch-3
 node .goal-loop/gate.mjs --verify batch-3
 ```
 
-The first runs the full test command and writes `.goal-loop/receipts/batch-3.json` (result, commit, tree, command, exit code, duration, a hash of the output, the log path and its tail). The second exits 0 only if that receipt passed for the current `HEAD` and the tree is still clean. Exit codes: 0 pass, 1 tests failed, 2 usage or config error, 3 refused (dirty tree or no commit), 4 verify failed.
+```bash
+git fetch origin && node .goal-loop/gate.mjs --verify batch-3 --base origin/main
+```
+
+The first runs the full test command and writes `.goal-loop/receipts/batch-3.json` (result, commit, tree, command, exit code, duration, a hash of the output, the log path and its tail). The second exits 0 only if that receipt passed for the current `HEAD` and the tree is still clean. With `--base <ref>` it also fails when that ref is not contained in `HEAD`: the default branch moved on after the gate, so the gate tested a combination the merge will not produce. The Orchestrator runs it before every push and before an `agent-after-green` merge, and gates again after merging the base in. Exit codes: 0 pass, 1 tests failed, 2 usage or config error, 3 refused (dirty tree or no commit), 4 verify failed.
 
 ## Ralph mode
 

@@ -5,6 +5,9 @@
 //   node .goal-loop/gate.mjs --label <batch>             run the gate, write .goal-loop/receipts/<batch>.json
 //   node .goal-loop/gate.mjs --verify <batch>            exit 0 only if that receipt passed for the current HEAD
 //                                                         and the tree is still clean
+//   node .goal-loop/gate.mjs --verify <batch> --base <ref>
+//                                                         also fail if <ref> (e.g. origin/main, after git fetch)
+//                                                         is not contained in HEAD: the base moved since the gate
 //   options: --config <file> (default .goal-loop/config.json)  --dry-run  --allow-untracked
 //
 // Exit codes: 0 pass, 1 tests failed, 2 usage/config error, 3 refused (dirty tree, no commit),
@@ -71,6 +74,15 @@ if (opt('--verify')) {
   if (r.tree !== h.tree) problems.push('the tree differs from the gated tree');
   if (r.command !== command) problems.push('gate.command changed since the gate ran');
   if (dirty.length) problems.push(`the working tree is not clean (${dirty.length} entries)`);
+  const base = opt('--base');
+  if (flag('--base')) {
+    if (!base || base.startsWith('-')) fail(2, 'usage: --base <ref>, for example --base origin/main');
+    const resolved = spawnSync('git', ['rev-parse', '--verify', '--quiet', `${base}^{commit}`], { encoding: 'utf8' });
+    if (resolved.status !== 0) fail(2, `--base ${base} is not a commit in this repository (run git fetch first?)`);
+    const contained = spawnSync('git', ['merge-base', '--is-ancestor', resolved.stdout.trim(), h.commit], { encoding: 'utf8' });
+    if (contained.status === 1) problems.push(`the base moved: ${base} (${resolved.stdout.trim().slice(0, 12)}) is not contained in HEAD; merge it and gate again`);
+    else if (contained.status !== 0) fail(2, `git merge-base failed: ${(contained.stderr || '').trim()}`);
+  }
   if (problems.length) fail(4, `verify failed: ${problems.join('; ')}`);
   out(`verify ok: ${label} passed for ${h.commit.slice(0, 12)} (${r.tests ?? 'test count unknown'}, ${r.durationSeconds} s)`);
   process.exit(0);

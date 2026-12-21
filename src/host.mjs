@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { addSecret, redact } from './log.mjs';
-import { childOptions, isListening, killTree, pidAlive, run, spawnDetached, winWrap } from './proc.mjs';
+import { childOptions, isDescendant, isListening, killTree, pidAlive, portOwner, processTable, run, spawnDetached, winWrap } from './proc.mjs';
 import { exists, isWindows, sys32, readJson, Refusal, samePath, sleep, uriToPath, waitFor } from './util.mjs';
 
 // Variables a GUI-less `code agent host` needs. Everything else (shell, IDE, other agents'
@@ -142,6 +142,11 @@ function installed(cfg) {
 export async function startHost(cfg, log, { dryRun = false, foreground = false, viaService = undefined } = {}) {
   const port = cfg.host.port;
   if (await isListening(port)) {
+    const held = await foreignPortHolder(cfg).catch(() => null);
+    if (held) {
+      log.error(portHeldText(cfg, held));
+      return false;
+    }
     log.info(`port ${port} already listening; nothing to do`);
     return true;
   }
@@ -176,6 +181,58 @@ export async function startHost(cfg, log, { dryRun = false, foreground = false, 
   if (ok) log.info(`host listening on ${port}`);
   else log.error(`host not listening on ${port} after ${cfg.host.startTimeoutSeconds} s; see ${cfg.hostLogFile}`);
   return !!ok;
+}
+
+// ---- a port held by something that is not the host -----------------------------------------
+// Seen on a real machine with the same design: a trim stopped the host, but its port stayed
+// listening under the dead host's PID, because a hung child process had inherited the listening
+// socket. The host start saw the port listening and did nothing, every continue failed with a
+// WebSocket error, and the session sat idle for hours. So when the port is already listening, its
+// owner is checked first. The watcher never kills it: it says who holds the port.
+
+/**
+ * Who holds the host's port, when it is not this kit's host: { pid, alive, name, heirs } (heirs:
+ * live processes whose parent is a dead owner, the likely holders of an inherited socket). null
+ * when the holder is the host, or when it cannot be told (no owner found, or `code agent ps`
+ * failed, or it lists no host on the port and noHostIsForeign is false): then today's behaviour stands. The host is the standalone host `code agent ps` lists on
+ * the port, or a process above or below it in the process tree. owner, table and ps can be injected
+ * for tests.
+ * @param {any} cfg
+ * @param {{ owner?: (port: number) => Promise<number | null>, table?: () => Promise<Map<number, any>>, ps?: () => Promise<any[]>, noHostIsForeign?: boolean }} [o]
+ * @returns {Promise<{ pid: number, alive: boolean, name: string | null, heirs: { pid: number, name: string }[] } | null>}
+ */
+export async function foreignPortHolder(cfg, { owner = portOwner, table = processTable, ps = () => agentPs(cfg), noHostIsForeign = false } = {}) {
+  const pid = await owner(cfg.host.port);
+  if (!pid) return null;
+  const t = await table();
+  // An empty table means the process query failed or timed out, not that nothing runs.
+  if (!t.size) return null;
+  const proc = t.get(pid);
+  if (!proc) {
+    // A live owner missing from the table means the table is incomplete: we cannot tell.
+    if (pidAlive(pid)) return null;
+    const heirs = [...t].filter(([, e]) => e.ppid === pid).map(([p, e]) => ({ pid: p, name: e.name || path.basename(e.exe || '') || '?' }));
+    return { pid, alive: false, name: null, heirs };
+  }
+  let hosts;
+  try { hosts = await ps(); } catch { return null; }
+  const info = findStandaloneHost(hosts, cfg.host.port);
+  const hostPid = Number(info?.host?.pid);
+  // `code agent ps` listing no host on the port is not proof of a foreign holder: its listing format
+  // could miss a healthy host. Only the watcher's no-host path (which already knows ps lists none)
+  // asks for the live holder to be reported then; host start keeps today's behaviour.
+  if (!(hostPid > 0) && !noHostIsForeign) return null;
+  if (hostPid > 0 && (isDescendant(t, pid, hostPid) || isDescendant(t, hostPid, pid))) return null;
+  return { pid, alive: true, name: proc.name || path.basename(proc.exe || '') || null, heirs: [] };
+}
+
+/** What to tell the human about a port held by something that is not the host. */
+export function portHeldText(cfg, held) {
+  const port = cfg.host.port;
+  const who = held.alive
+    ? `process ${held.pid} (${held.name ?? 'unknown image'}), which \`code agent ps\` does not list as this kit's host`
+    : `process ${held.pid}, which has exited; a process that inherited its listening socket keeps the port open${held.heirs.length ? ` (still running with it as parent: ${held.heirs.slice(0, 5).map((h) => `${h.pid} ${h.name}`).join(', ')})` : ''}`;
+  return `port ${port} is listening, but it is held by ${who}. The agent host cannot start until the port is freed: end that process yourself (the watcher does not kill it), then start the host (copilot-forever host start, or its installed service); the watcher then sends any owed continue.`;
 }
 
 /** Service mode: host output piped through redaction into host.log; returns when the port closes. */
